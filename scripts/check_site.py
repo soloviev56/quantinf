@@ -4,10 +4,12 @@
 
 Ищет: формулы, которые не распознались (остатки $ и \\frac в тексте),
 страницы без заголовка (<title> из имени временного файла), ошибки
-исполнения ячеек (Traceback в выводе). Код возврата 1, если что-то найдено.
+исполнения ячеек (Traceback в выводе), лекции без ноутбука .ipynb (или
+ноутбук с выводами). Код возврата 1, если что-то найдено.
 """
 import glob
 import html
+import json
 import re
 import sys
 
@@ -24,6 +26,18 @@ for f in sorted(glob.glob("_site/**/*.html", recursive=True)):
     t = html.unescape(re.sub(r"<[^>]+>", " ", t))
     for m in re.finditer(r".{0,40}(?:\$|\\(?:frac|lvert|rangle|mathrm|sqrt)\b).{0,40}", t):
         problems.append(f"{f}: нераспознанная формула: …{m.group(0).strip()}…")
+
+for f in sorted(glob.glob("_site/Лекции/Часть_*/*/лекция.html")):
+    nb_path = f[:-len(".html")] + ".ipynb"
+    try:
+        nb = json.load(open(nb_path, encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        problems.append(f"{nb_path}: нет ноутбука или он не читается ({e})")
+        continue
+    if any(c.get("outputs") for c in nb.get("cells", [])):
+        problems.append(f"{nb_path}: в ноутбуке есть выводы ячеек")
+    if "path" in nb.get("metadata", {}).get("kernelspec", {}):
+        problems.append(f"{nb_path}: в метаданных ядра остался локальный путь")
 
 print("\n".join(problems) if problems else "сайт: замечаний нет")
 sys.exit(1 if problems else 0)
