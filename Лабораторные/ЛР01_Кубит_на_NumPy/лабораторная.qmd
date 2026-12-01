@@ -1,0 +1,331 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР01_Кубит_на_NumPy/решение.qmd, затем `labs.py build`.
+title: "ЛР1. Кубит на NumPy: состояния, гейты, статистика измерений"
+jupyter: python3
+---
+
+**Лекции:** [I.1](../../Лекции/Часть_I/I.01_Линейная_алгебра/лекция.qmd)–[I.2](../../Лекции/Часть_I/I.02_Постулаты_и_кубит/лекция.qmd). **Стек:** NumPy, SciPy, Matplotlib; Qiskit — для сверки.
+
+**Цель:** научиться переводить постулаты в код; понять геометрию сферы Блоха и статистику оценок по конечному числу измерений.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции из заданий 1–2 после проверки перенесите в `qlib/linalg.py` и `qlib/states.py`, а проверки — в `tests/` (см. общие положения практикума).
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите вектор Блоха состояния $\cos\frac\theta2\lvert0\rangle + e^{i\varphi}\sin\frac\theta2\lvert1\rangle$;
+- покажите, что $R_{\mathbf n}(\alpha) = \exp(-i\alpha\,\mathbf n\cdot\boldsymbol\sigma/2)$ поворачивает вектор Блоха на угол $\alpha$ вокруг оси $\mathbf n$.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import numpy as np
+import scipy.linalg as sla
+import matplotlib.pyplot as plt
+
+rng = np.random.default_rng(2026)
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+H = np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2)
+S = np.diag([1, 1j])
+T = np.diag([1, np.exp(1j * np.pi / 4)])
+PAULI = [X, Y, Z]
+
+
+def random_hermitian(d, rng):
+    """Случайная эрмитова матрица d×d (для тестов)."""
+    A = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))
+    return (A + A.conj().T) / 2
+
+
+def random_unitary(d, rng):
+    """Случайная унитарная матрица по мере Хаара (QR гинибровской матрицы)."""
+    A = (rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))) / np.sqrt(2)
+    Q, R = np.linalg.qr(A)
+    return Q * (np.diag(R) / np.abs(np.diag(R)))
+```
+
+## Задание 1. Модуль `qlib/linalg.py`
+
+Функции `dag`, `is_hermitian`, `is_unitary`, `funm_hermitian(A, f)` (функция от эрмитовой матрицы через спектральное разложение), `equal_up_to_phase(U, V)`.
+
+```{python}
+def dag(A):
+    """Эрмитово сопряжение."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def is_hermitian(A, tol=1e-10):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def is_unitary(U, tol=1e-10):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def funm_hermitian(A, f):
+    """f(A) для эрмитовой A через спектральное разложение A = V diag(λ) V†."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def equal_up_to_phase(U, V, tol=1e-10):
+    """True, если U = e^{iφ} V для некоторого φ."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+**Проверка задания 1.** Сравнение `funm_hermitian(H, lambda x: exp(-1j*x))` с `scipy.linalg.expm(-1j*H)` на 100 случайных эрмитовых матрицах 2×2…8×8, ошибка < 10⁻¹².
+
+```{python}
+err = 0.0
+for _ in range(100):
+    d = rng.integers(2, 9)
+    Hm = random_hermitian(d, rng)
+    assert is_hermitian(Hm)
+    U = funm_hermitian(Hm, lambda x: np.exp(-1j * x))
+    assert is_unitary(U)
+    err = max(err, np.abs(U - sla.expm(-1j * Hm)).max())
+assert err < 1e-12, err
+U = random_unitary(4, rng)
+assert equal_up_to_phase(np.exp(0.7j) * U, U) and not equal_up_to_phase(U, U @ np.diag([1, 1, 1, -1]))
+assert not is_hermitian(np.array([[0, 1], [0, 0]])) and not is_unitary(2 * I2)
+print(f"✓ задание 1: максимальная ошибка funm_hermitian = {err:.1e}")
+```
+
+## Задание 2. Сфера Блоха
+
+Функции `state_to_bloch`, `bloch_to_state`. Численно проверьте утверждение из допуска для 1000 случайных пар $(\mathbf n, \alpha)$: сравните с поворотом по формуле Родрига.
+
+```{python}
+def state_to_bloch(psi):
+    """Вектор Блоха (r_x, r_y, r_z) чистого состояния psi (вектор длины 2)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def bloch_to_state(r):
+    """Чистое состояние с вектором Блоха r (|r| = 1); глобальная фаза — любая."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def rotation(n, alpha):
+    """R_n(α) = exp(-i α n·σ / 2)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def rodrigues(r, n, alpha):
+    """Поворот вектора r на угол α вокруг единичной оси n (формула Родрига)."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+```{python}
+th, ph = 1.1, 2.3
+psi = np.array([np.cos(th / 2), np.exp(1j * ph) * np.sin(th / 2)])
+assert np.allclose(state_to_bloch(psi),
+                   [np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+err = 0.0
+for _ in range(1000):
+    psi = rng.normal(size=2) + 1j * rng.normal(size=2)
+    psi /= np.linalg.norm(psi)
+    r = state_to_bloch(psi)
+    assert abs(np.linalg.norm(r) - 1) < 1e-12
+    assert np.allclose(state_to_bloch(bloch_to_state(r)), r)
+    n = rng.normal(size=3)
+    alpha = rng.uniform(0, 4 * np.pi)
+    assert is_unitary(rotation(n, alpha))
+    err = max(err, np.abs(state_to_bloch(rotation(n, alpha) @ psi) - rodrigues(r, n, alpha)).max())
+assert err < 1e-12, err
+print(f"✓ задание 2: R_n(α) совпадает с поворотом Родрига, ошибка {err:.1e}")
+```
+
+## Задание 3. Тождества гейтов
+
+Проверьте $HXH = Z$, $HZH = X$, $SXS^\dagger = Y$, $T^2 = S$, $T^8 = I$, а также $XYZ = iI$. Для каждого тождества укажите, выполняется ли оно точно или с точностью до глобальной фазы.
+
+```{python}
+identities = {
+    "HXH = Z": (H @ X @ H, Z),
+    "HZH = X": (H @ Z @ H, X),
+    "SXS† = Y": (S @ X @ dag(S), Y),
+    "T² = S": (T @ T, S),
+    "T⁸ = I": (np.linalg.matrix_power(T, 8), I2),
+    "XYZ = iI": (X @ Y @ Z, 1j * I2),
+}
+# Для каждого тождества: "точно" или "с точностью до фазы" (или "неверно")
+verdict = {}
+for name, (lhs, rhs) in identities.items():
+    # ВАШ КОД
+    raise NotImplementedError
+    print(f"{name:10s} {verdict[name]}")
+```
+
+```{python}
+assert all(v == "точно" for v in verdict.values()), verdict
+print("✓ задание 3: все шесть тождеств выполняются точно (не только с точностью до фазы)")
+```
+
+## Задание 4. Случайные состояния по мере Хаара
+
+Сгенерируйте $10^5$ состояний двумя способами:
+
+- (а) нормированный комплексный гауссов вектор;
+- (б) равномерные $\theta\in[0,\pi]$ и $\varphi\in[0,2\pi)$.
+
+Постройте гистограммы $z$-компоненты вектора Блоха. Объясните, почему способ (б) неверен. *Контроль:* в способе (а) $z$ распределено равномерно на $[-1, 1]$ (теорема Архимеда).
+
+```{python}
+N = 10**5
+# z_a, z_b — массивы z-компонент вектора Блоха для способов (а) и (б)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.2), sharey=True)
+for a, z, name in [(ax[0], z_a, "(а) гауссов вектор"), (ax[1], z_b, "(б) равномерные θ, φ")]:
+    a.hist(z, bins=40, range=(-1, 1), density=True, alpha=0.8)
+    a.axhline(0.5, color="k", ls="--", lw=1, label="равномерное, 1/2")
+    a.set_title(name)
+    a.set_xlabel("$z$")
+ax[0].set_ylabel("плотность")
+ax[0].legend(loc="lower center")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+from scipy import stats
+
+p_a = stats.kstest(z_a, "uniform", args=(-1, 2)).pvalue
+p_b = stats.kstest(z_b, "uniform", args=(-1, 2)).pvalue
+assert len(z_a) == len(z_b) == 10**5
+assert p_a > 1e-3, f"способ (а) должен давать равномерное z (p = {p_a:.2g})"
+assert p_b < 1e-6, "способ (б) не должен давать равномерное z"
+print(f"✓ задание 4: тест Колмогорова–Смирнова на равномерность: (а) p = {p_a:.2f}, (б) p = {p_b:.1e}")
+```
+
+## Задание 5. Статистика измерений
+
+Функция `measure(psi, basis, shots, rng)`. Для случайного состояния оцените вектор Блоха по измерениям в базисах $X$, $Y$, $Z$ при shots $= 10^1\ldots10^5$ (по 200 повторов). Постройте в log-log масштабе среднеквадратичную ошибку оценки от числа измерений. *Контроль:* наклон $-1/2$. Сравните с аналитическим значением дисперсии $(1 - r_i^2)/\text{shots}$.
+
+```{python}
+def measure(psi, basis, shots, rng):
+    """Число исходов «+1» при shots измерениях наблюдаемой basis ∈ {'X','Y','Z'} в состоянии psi."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+```{python}
+psi0 = random_unitary(2, rng)[:, 0]
+r_true = state_to_bloch(psi0)
+shots_list = 10 ** np.arange(1, 6)
+reps = 200
+# rmse[i, k] — среднеквадратичная ошибка оценки r_k (k = x, y, z) при shots_list[i],
+# theory[i, k] — аналитическое значение sqrt((1 - r_k²)/shots)
+# ВАШ КОД
+raise NotImplementedError
+
+slopes = [np.polyfit(np.log10(shots_list), np.log10(rmse[:, k]), 1)[0] for k in range(3)]
+fig, ax = plt.subplots(figsize=(5.5, 3.8))
+for k, (c, b, mk) in enumerate(zip("C0 C1 C2".split(), "xyz", "o^s")):
+    ax.loglog(shots_list, rmse[:, k], mk, color=c, mfc="none", ms=8 - k,
+              label=f"$r_{b}$: наклон {slopes[k]:.3f}")
+    ax.loglog(shots_list, theory[:, k], "-", color=c, lw=1)
+ax.set_xlabel("число измерений (shots)")
+ax.set_ylabel("среднеквадратичная ошибка")
+ax.set_title("точки — моделирование, линии — $\\sqrt{(1-r_i^2)/\\mathrm{shots}}$")
+ax.legend()
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+assert rmse.shape == (5, 3)
+assert all(abs(s + 0.5) < 0.05 for s in slopes), slopes
+ratio = rmse / theory
+assert np.all(np.abs(ratio - 1) < 0.25), ratio.round(2)
+print("✓ задание 5: наклоны", np.round(slopes, 3), "; моделирование/теория от",
+      round(ratio.min(), 2), "до", round(ratio.max(), 2))
+```
+
+## Задание 6. Сверка с Qiskit
+
+Приготовьте те же состояния через `QuantumCircuit` и `Statevector`, нарисуйте их на сфере (`plot_bloch_vector`). Покажите на примере двух кубитов, что порядок тензорных множителей в Qiskit обратный.
+
+```{python}
+from qiskit import QuantumCircuit
+from qiskit.quantum_info import Statevector
+from qiskit.visualization import plot_bloch_vector
+
+th, ph = 1.1, 2.3
+# psi_qiskit — Statevector, приготовленный схемой из |0⟩ (подсказка: R_y(θ), затем фазовый гейт)
+# ВАШ КОД
+raise NotImplementedError
+psi_np = np.array([np.cos(th / 2), np.exp(1j * ph) * np.sin(th / 2)])
+assert equal_up_to_phase(psi_qiskit.data.reshape(2, 1), psi_np.reshape(2, 1))
+plot_bloch_vector(state_to_bloch(psi_np), title="θ = 1,1, φ = 2,3")
+```
+
+```{python}
+# Два кубита: q0 в |1⟩, q1 в |0⟩. kron_np — np.kron в «книжном» порядке (q0 слева),
+# psi2 — Statevector той же схемы в Qiskit
+qc2 = QuantumCircuit(2)
+qc2.x(0)
+psi2 = Statevector(qc2)
+# ВАШ КОД
+raise NotImplementedError
+print("np.kron(q0, q1):", kron_np.real, " Qiskit:", psi2.data.real, " метка:", {str(k): float(v) for k, v in psi2.probabilities_dict().items()})
+assert not np.allclose(psi2.data, kron_np)
+assert np.allclose(psi2.data, kron_qiskit_order)
+print("✓ задание 6: в Qiskit кубит 0 — младший (правый) множитель")
+```
+
+## Дополнительное задание (*)
+
+Реализуйте ZYZ-разложение произвольного $U\in U(2)$: $U = e^{i\alpha}R_z(\beta)R_y(\gamma)R_z(\delta)$. Проверьте на 1000 случайных унитарных операторах (оно понадобится в ЛР5).
+
+```{python}
+def Rz(a):
+    return np.diag([np.exp(-1j * a / 2), np.exp(1j * a / 2)])
+
+
+def Ry(a):
+    return np.array([[np.cos(a / 2), -np.sin(a / 2)], [np.sin(a / 2), np.cos(a / 2)]], dtype=complex)
+
+
+def zyz(U):
+    """Углы (α, β, γ, δ) с U = e^{iα} Rz(β) Ry(γ) Rz(δ)."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+```{python}
+err = 0.0
+tests = [random_unitary(2, rng) for _ in range(1000)] + [I2, X, H, S, T, Z]
+for U in tests:
+    a, b, g, d = zyz(U)
+    err = max(err, np.abs(U - np.exp(1j * a) * Rz(b) @ Ry(g) @ Rz(d)).max())
+assert err < 1e-10, err
+print(f"✓ дополнительное задание: ZYZ, максимальная ошибка {err:.1e} (1000 случайных U и 6 гейтов)")
+```
+
+## Сдать
+
+`qlib/linalg.py`, `qlib/states.py`, тесты, ноутбук, отчёт.
+
+## Контрольные вопросы
+
+1. Почему глобальная фаза ненаблюдаема, а относительная наблюдаема?
+2. Сколько вещественных параметров у чистого состояния кубита? У смешанного?
+3. Почему для оценки одной компоненты вектора Блоха с точностью 0,01 нужно порядка $10^4$ измерений?
+4. Какие однокубитные гейты переводят ось $Z$ в ось $X$? Сколько их с точностью до фазы?

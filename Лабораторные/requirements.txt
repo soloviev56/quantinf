@@ -1,0 +1,20 @@
+# Окружение лабораторных работ курса «Квантовая информатика».
+# Проверено: Python 3.12, все эталонные решения выполняются в этом окружении.
+#   python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+cvxpy==1.9.4
+jupyter==1.1.1
+matplotlib==3.11.2
+mitiq[qiskit]==1.1.0
+networkx==3.7
+numpy==2.2.6
+pennylane==0.45.1
+PyMatching==2.4.0
+pytest==9.2.0
+qiskit==2.6.2
+qiskit-aer==0.17.2
+qiskit-experiments==0.14.2
+qiskit-ibm-runtime==0.41.1
+qutip==5.3.1
+scipy==1.17.1
+sinter==1.16.0
+stim==1.16.0

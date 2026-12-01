@@ -3,7 +3,8 @@
 --    заголовком страницы (исходные .md остаются пригодными и для pandoc).
 -- 2. Если рядом с лекцией лежит примеры.py, в начало страницы добавляется
 --    ссылка на скачивание.
--- 3. В ноутбуке (формат ipynb) относительные ссылки заменяются абсолютными
+-- 3. На странице лабораторной работы — где взять заготовку и окружение.
+-- 4. В ноутбуке (формат ipynb) относительные ссылки заменяются абсолютными
 --    ссылками на сайт: скачанный ноутбук живёт отдельно от сайта.
 
 local SITE = "https://soloviev56.github.io/quantinf/"
@@ -74,6 +75,29 @@ local function Pandoc(doc)
 
   local input = quarto.doc.input_file
   local dir = pandoc.path.directory(input)
+  if pandoc.path.filename(input) == "лабораторная.qmd" then
+    if is_ipynb() then
+      doc.blocks:insert(1, pandoc.Para({
+        pandoc.Strong({pandoc.Str("Заготовка к лабораторной работе.")}), pandoc.Space(),
+        pandoc.Str("Текст задания — тот же, что на "),
+        pandoc.Link({pandoc.Str("странице работы")}, page_url()),
+        pandoc.Str(". Окружение: "),
+        pandoc.Link({pandoc.Code("requirements.txt")}, site_url("../requirements.txt")),
+        pandoc.Str("."),
+      }))
+    else
+      doc.blocks:insert(1, pandoc.Div({
+        pandoc.Para({
+          pandoc.Strong({pandoc.Str("Заготовка:")}), pandoc.Space(),
+          pandoc.Str("ноутбук Jupyter — ссылка «Jupyter» справа, в блоке «Другие форматы»."
+            .. " На этой странице — текст задания и код заготовки; выполняйте работу в ноутбуке."
+            .. " Окружение: "),
+          pandoc.Link({pandoc.Code("requirements.txt")}, "../requirements.txt"),
+          pandoc.Str("."),
+        })
+      }, pandoc.Attr("", {"callout-note"}, {appearance = "simple"})))
+    end
+  end
   if file_exists(pandoc.path.join({dir, "примеры.py"})) then
     if is_ipynb() then
       doc.blocks:insert(1, pandoc.Para({

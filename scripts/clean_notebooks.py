@@ -1,4 +1,4 @@
-"""Очистка ноутбуков лекций после сборки сайта (post-render в _quarto.yml).
+"""Очистка ноутбуков лекций и заготовок лабораторных после сборки сайта (post-render в _quarto.yml).
 
 Ноутбуки (_site/Лекции/**/лекция.ipynb) собираются без выполнения ячеек:
 студент запускает их сам, а вывод ячеек показан на странице лекции.
@@ -15,7 +15,9 @@ ROOT = os.environ.get("QUARTO_PROJECT_OUTPUT_DIR", "_site")
 KERNEL = {"name": "python3", "display_name": "Python 3 (ipykernel)", "language": "python"}
 
 count = 0
-for path in sorted(glob.glob(os.path.join(ROOT, "Лекции", "**", "лекция.ipynb"), recursive=True)):
+PATTERNS = [os.path.join(ROOT, "Лекции", "**", "лекция.ipynb"),
+            os.path.join(ROOT, "Лабораторные", "*", "лабораторная.ipynb")]
+for path in sorted(p for pat in PATTERNS for p in glob.glob(pat, recursive=True)):
     with open(path, encoding="utf-8") as f:
         nb = json.load(f)
     nb.setdefault("metadata", {})["kernelspec"] = dict(KERNEL)
@@ -28,4 +30,4 @@ for path in sorted(glob.glob(os.path.join(ROOT, "Лекции", "**", "лекц�
         json.dump(nb, f, ensure_ascii=False, indent=1)
         f.write("\n")
     count += 1
-print(f"ноутбуки лекций: {count} очищено и проверено")
+print(f"ноутбуки лекций и заготовки лабораторных: {count} очищено и проверено")
