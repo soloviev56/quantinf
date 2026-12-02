@@ -1,0 +1,315 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР03_Телепортация/решение.qmd, затем `labs.py build`.
+title: "ЛР3. Телепортация, сверхплотное кодирование, динамические схемы"
+jupyter: python3
+---
+
+**Лекция:** [I.5](../../Лекции/Часть_I/I.05_Протоколы_на_запутанности/лекция.qmd). **Стек:** Qiskit, Qiskit Aer; по желанию — реальный бэкенд IBM.
+
+**Цель:** реализовать протоколы на запутанности с mid-circuit измерениями и классическим управлением; количественно увидеть, как шум ресурса ухудшает протокол и где классический предел.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции этой работы (схемы протоколов, томография кубита, взаимная информация) после проверки перенесите в `qlib` (например, `qlib/protocols.py`), а проверки — в `tests/` (см. общие положения практикума). Частичный след и верность в ячейке подготовки даны готовыми — их можно заменить своими функциями из `qlib` (ЛР2).
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите телепортацию: разложите $\lvert\psi\rangle\lvert\Phi^+\rangle$ по базису Белла на первых двух кубитах;
+- покажите, что если ресурс — состояние Вернера с параметром $p$, средняя верность телепортации равна $(1 + p)/2$.
+
+*Соглашение этой работы:* состояние Вернера $\rho_p = p\,\lvert\Phi^+\rangle\langle\Phi^+\rvert + (1 - p)\,I/4$ (в ЛР4 то же семейство строится вокруг $\lvert\Psi^-\rangle$ — они отличаются локальным унитарным оператором).
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import numpy as np
+import matplotlib.pyplot as plt
+
+from qiskit import QuantumCircuit, QuantumRegister, ClassicalRegister, transpile
+from qiskit.quantum_info import Statevector, DensityMatrix, partial_trace
+from qiskit_aer import AerSimulator
+from qiskit_aer.noise import depolarizing_error
+
+rng = np.random.default_rng(2026)
+sim = AerSimulator(seed_simulator=2026)
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+PAULI = {"X": X, "Y": Y, "Z": Z}
+phi_plus = np.array([1, 0, 0, 1], dtype=complex) / np.sqrt(2)
+
+
+def bloch_angles(r):
+    """Углы (θ, φ) единичного вектора Блоха r: состояние R_z(φ) R_y(θ)|0⟩."""
+    return np.arccos(np.clip(r[2], -1, 1)), np.arctan2(r[1], r[0])
+
+
+def state_from_angles(theta, phi):
+    return np.array([np.cos(theta / 2), np.exp(1j * phi) * np.sin(theta / 2)])
+
+
+def random_bloch(n, rng):
+    """n случайных точек на сфере Блоха (мера Хаара)."""
+    v = rng.normal(size=(n, 3))
+    return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+
+def fidelity_pure(psi, rho):
+    """Верность ⟨ψ|ρ|ψ⟩ чистого состояния ψ и матрицы плотности ρ (можно заменить своей из qlib, ЛР2)."""
+    return float(np.real(psi.conj() @ rho @ psi))
+
+
+# тестовые состояния: 6 «полюсов» сферы Блоха и 20 случайных
+poles = np.array([[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=float)
+test_bloch = np.vstack([poles, random_bloch(20, rng)])
+```
+
+## Задание 1. Телепортация с динамическими схемами
+
+Телепортация с динамическими схемами (`if_test` по классическим битам). Проверьте на 6 «полюсах» сферы Блоха и на 20 случайных состояниях (массив `test_bloch`). Верность определяйте томографией выходного кубита: $X$, $Y$, $Z$ по $10^4$ запусков. *Контроль:* $F \approx 1$ в пределах статистической ошибки.
+
+*Подсказка:* для чистого входа с вектором Блоха $\mathbf r_{\text{in}}$ и восстановленного вектора $\mathbf r_{\text{out}}$ верность $F = \frac12(1 + \mathbf r_{\text{in}}\cdot\mathbf r_{\text{out}})$; её статистическая ошибка $\sigma_F = \frac12\sqrt{\sum_i r_{\text{in},i}^2(1 - r_{\text{out},i}^2)/\text{shots}}$.
+
+```{python}
+def teleport_dynamic(theta, phi, basis):
+    """Схема телепортации: кубит 0 — вход R_z(φ)R_y(θ)|0⟩, кубиты 1, 2 — пара Белла;
+    белловское измерение (0, 1) с mid-circuit измерением и коррекцией на кубите 2 через if_test;
+    затем измерение кубита 2 в базисе basis ∈ {'X','Y','Z'} в отдельный классический регистр «out»."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def expectation_out(counts):
+    """⟨σ⟩ = P(0) − P(1) для регистра «out» (в ключах counts регистры разделены пробелом, «out» — первый)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+shots = 10**4
+# r_out[i] — восстановленный вектор Блоха выхода для test_bloch[i]; F_tele[i] — верность
+# ВАШ КОД
+raise NotImplementedError
+print("верности:", np.round(F_tele, 4))
+print(teleport_dynamic(1.0, 0.5, "Y").draw("text", fold=-1))
+```
+
+```{python}
+qc = teleport_dynamic(1.0, 0.5, "Z")
+names = [ins.operation.name for ins in qc.data]
+assert "if_else" in names, "коррекция должна быть динамической (if_test)"
+assert names.index("measure") < names.index("if_else"), "нужно mid-circuit измерение до коррекции"
+assert r_out.shape == (26, 3) and F_tele.shape == (26,)
+sigma_F = 0.5 * np.sqrt(np.sum(test_bloch**2 * (1 - np.clip(r_out, -1, 1) ** 2), axis=1) / shots) + 1e-3
+z = np.abs(F_tele - 1) / sigma_F
+assert z.max() < 5, z.round(1)
+print(f"✓ задание 1: средняя верность {F_tele.mean():.4f}, минимальная {F_tele.min():.4f}; "
+      f"отклонение от 1 не более {z.max():.1f}σ")
+```
+
+## Задание 2. Отложенное измерение
+
+Замените классическое управление на квантовые CX и CZ и убедитесь, что приведённое состояние выходного кубита совпадает (сравнение через `DensityMatrix`, без сэмплирования).
+
+```{python}
+def teleport_deferred(theta, phi):
+    """Та же телепортация без измерений: коррекция — CX (кубит 1 → 2) и CZ (кубит 0 → 2)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# rho_out_deferred[i] — приведённая матрица плотности 2×2 кубита 2 для test_bloch[i]
+# ВАШ КОД
+raise NotImplementedError
+```
+
+```{python}
+qc = teleport_deferred(1.0, 0.5)
+assert all(ins.operation.name not in ("measure", "if_else") for ins in qc.data), "без измерений и if_test"
+err = 0.0
+for r, rho in zip(test_bloch, rho_out_deferred):
+    psi = state_from_angles(*bloch_angles(r))
+    err = max(err, np.abs(np.asarray(rho) - np.outer(psi, psi.conj())).max())
+assert err < 1e-10, err
+print(f"✓ задание 2: приведённое состояние выхода совпадает со входом на 26 состояниях, ошибка {err:.1e}")
+```
+
+## Задание 3. Шумный ресурс
+
+Добавьте деполяризующий шум на пару Белла, чтобы получить состояние Вернера с $p\in[0, 1]$. Постройте среднюю верность (по 50 случайным входным состояниям) от $p$. Сравните с $(1 + p)/2$ и отметьте классический порог $2/3$. *Контроль:* пересечение при $p = 1/3$.
+
+*Подсказка:* двухкубитный канал `depolarizing_error(λ, 2)` из `qiskit_aer.noise` действует как $\rho\mapsto(1 - \lambda)\rho + \lambda I/4$; его можно вставить в схему как инструкцию (`qc.append(error, [1, 2])`). Верность можно считать точно (по матрице плотности, `save_density_matrix`) или по томографии.
+
+```{python}
+p_list = np.linspace(0, 1, 11)
+inputs = random_bloch(50, rng)
+# F_mean[k] — средняя по inputs верность телепортации с ресурсом Вернера p_list[k]
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(5.5, 3.8))
+ax.plot(p_list, (1 + p_list) / 2, "k-", lw=1, label="$(1+p)/2$")
+ax.plot(p_list, F_mean, "o", mfc="none", label="моделирование (50 состояний)")
+ax.axhline(2 / 3, color="C3", ls="--", lw=1, label="классический предел 2/3")
+ax.axvline(1 / 3, color="gray", ls=":", lw=1)
+ax.set_xlabel("параметр Вернера $p$")
+ax.set_ylabel("средняя верность")
+ax.legend(loc="upper left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+assert F_mean.shape == p_list.shape
+dev = np.abs(F_mean - (1 + p_list) / 2).max()
+assert dev < 0.01, dev
+p_cross = np.interp(2 / 3, F_mean, p_list)
+assert abs(p_cross - 1 / 3) < 0.03, p_cross
+print(f"✓ задание 3: отклонение от (1 + p)/2 не более {dev:.1e}; пересечение с 2/3 при p ≈ {p_cross:.3f}")
+```
+
+## Задание 4. Классическая стратегия «измерить и приготовить»
+
+Смоделируйте её: Алиса измеряет вход в базисе $Z$, отправляет бит, Боб готовит $\lvert0\rangle$ или $\lvert1\rangle$. *Контроль:* средняя верность по мере Хаара $2/3$. Объясните, почему никакая классическая стратегия не даёт больше.
+
+```{python}
+n_haar = 10**5
+# F_mp_each[i] — верность для i-го из n_haar случайных (по Хаару) входных состояний (один прогон протокола на состояние)
+# ВАШ КОД
+raise NotImplementedError
+```
+
+```{python}
+assert len(F_mp_each) == n_haar and F_mp_each.min() >= 0 and F_mp_each.max() <= 1
+F_mp = F_mp_each.mean()
+se = F_mp_each.std() / np.sqrt(n_haar)
+assert abs(F_mp - 2 / 3) < 5 * se, (F_mp, se)
+print(f"✓ задание 4: средняя верность «измерить и приготовить» {F_mp:.4f} ± {se:.4f}")
+```
+
+## Задание 5. Сверхплотное кодирование
+
+Передайте 4 двухбитных сообщения. Постройте матрицу вероятностей «отправлено → принято» при идеальном и шумном (Вернер, $p = 0{,}8$) ресурсе. Вычислите взаимную информацию между входом и выходом в битах. *Контроль:* 2 бита при $p = 1$.
+
+Сообщения равновероятны; сообщение $m\in\{0, 1, 2, 3\}$ — двухбитное число, принятое $m'$ — тоже. Кодирование выберите сами, но декодер должен возвращать то же число.
+
+```{python}
+def superdense_circuit(m, p=1.0):
+    """Сверхплотное кодирование сообщения m (0…3) по ресурсу Вернера с параметром p.
+    Результат измерения (оба кубита) — принятое сообщение m' как число из ключа counts."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def mutual_information(P):
+    """Взаимная информация (бит) между равновероятным входом и выходом канала с матрицей P[m, m']."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# P_ideal[m, m'], P_noisy[m, m'] — доли приёма m' при отправке m (shots запусков на сообщение),
+# I_ideal, I_noisy — взаимная информация в битах
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 2, figsize=(8, 3.6))
+for a, P, title in [(ax[0], P_ideal, f"идеальный ресурс: I = {I_ideal:.3f} бит"),
+                    (ax[1], P_noisy, f"Вернер, p = 0,8: I = {I_noisy:.3f} бит")]:
+    im = a.imshow(P, vmin=0, vmax=1, cmap="Blues")
+    for i in range(4):
+        for j in range(4):
+            a.text(j, i, f"{P[i, j]:.2f}", ha="center", va="center",
+                   color="white" if P[i, j] > 0.5 else "black", fontsize=9)
+    a.set_xticks(range(4), ["00", "01", "10", "11"])
+    a.set_yticks(range(4), ["00", "01", "10", "11"])
+    a.set_xlabel("принято")
+    a.set_ylabel("отправлено")
+    a.set_title(title, fontsize=10)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+assert abs(mutual_information(np.eye(4)) - 2) < 1e-12
+assert abs(mutual_information(np.full((4, 4), 0.25))) < 1e-12
+assert abs(mutual_information(np.kron(np.eye(2), np.full((2, 2), 0.5))) - 1) < 1e-12
+assert P_ideal.shape == P_noisy.shape == (4, 4)
+assert np.allclose(P_ideal, np.eye(4)), "при идеальном ресурсе сообщение должно приниматься без ошибок"
+assert abs(I_ideal - 2) < 1e-9
+p = 0.8
+P_th = p * np.eye(4) + (1 - p) / 4
+zz = np.abs(P_noisy - P_th) / np.sqrt(P_th * (1 - P_th) / shots)
+assert zz.max() < 5, zz.round(1)
+I_th = mutual_information(P_th)
+assert abs(I_noisy - I_th) < 0.03, (I_noisy, I_th)
+print(f"✓ задание 5: I = {I_ideal:.3f} бит при p = 1; I = {I_noisy:.3f} бит при p = 0,8; "
+      f"матрица согласуется с моделью Вернера (≤ {zz.max():.1f}σ)")
+```
+
+## Задание 6. Обмен запутанностью
+
+Четыре кубита: пары (1, 2) и (3, 4) в состоянии $\lvert\Phi^+\rangle$, белловское измерение на (2, 3), коррекция на 4. Проверьте, что пара (1, 4) в состоянии Белла: верность, а также значение CHSH на ней (см. ЛР4).
+
+Кубиты 1…4 — это кубиты 0…3 схемы Qiskit. Для CHSH используйте наблюдаемые $A_0 = Z$, $A_1 = X$ (кубит 1) и $B_{0,1} = (Z\pm X)/\sqrt2$ (кубит 4): $S = \langle A_0B_0\rangle + \langle A_0B_1\rangle + \langle A_1B_0\rangle - \langle A_1B_1\rangle$.
+
+```{python}
+def swapping_circuit():
+    """Обмен запутанностью: две пары Φ⁺ (0,1) и (2,3), белловское измерение (1,2) с mid-circuit
+    измерением в регистр «m», коррекция кубита 3 через if_test. Без финальных измерений."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# rho_14 — матрица плотности 4×4 пары (кубиты 0 и 3 схемы) после обмена;
+# F_swap — её верность с Φ⁺; S_swap — значение CHSH на этой паре по измерениям (shots на каждую пару настроек)
+# ВАШ КОД
+raise NotImplementedError
+print(f"F = {F_swap:.6f}, корреляции {np.round(E, 3)}, S = {S_swap:.4f}")
+```
+
+```{python}
+names = [ins.operation.name for ins in swapping_circuit().data]
+assert "if_else" in names and "measure" in names, "нужна динамическая схема: измерение и if_test"
+rho_14 = np.asarray(rho_14)
+assert rho_14.shape == (4, 4) and abs(np.trace(rho_14) - 1) < 1e-9
+assert abs(F_swap - 1) < 1e-9 and abs(fidelity_pure(phi_plus, rho_14) - F_swap) < 1e-9
+assert abs(S_swap - 2 * np.sqrt(2)) < 0.08, S_swap
+print(f"✓ задание 6: пара (1, 4) в состоянии Φ⁺ (F = {F_swap:.6f}); CHSH S = {S_swap:.3f} > 2")
+```
+
+## Дополнительное задание (*)
+
+Запустите телепортацию на fake-бэкенде и, если позволяет квота, на реальном устройстве IBM. Сравните верность с вариантом из задания 2. Какой вклад дают ошибки mid-circuit измерений?
+
+*Здесь — только fake-бэкенд* (`FakeManilaV2`: шумовая модель реального 5-кубитного устройства, поддерживает динамические схемы); запуск на реальном устройстве — по желанию, при наличии квоты, и в автопроверку не входит. Для варианта задания 2 добавьте в конец томографию кубита 2 (как в задании 1).
+
+```{python}
+from qiskit_ibm_runtime.fake_provider import FakeManilaV2
+
+backend = FakeManilaV2()
+fake_sim = AerSimulator.from_backend(backend, seed_simulator=2026)
+shots_fake = 4000
+# F_fake_dyn[i], F_fake_def[i] — верность на fake-бэкенде для poles[i]: динамическая схема (задание 1)
+# и схема с отложенным измерением (задание 2) с томографией выхода
+# ВАШ КОД
+raise NotImplementedError
+print("полюс:           ", ["+Z", "−Z", "+X", "−X", "+Y", "−Y"])
+print("динамическая:    ", np.round(F_fake_dyn, 3))
+print("отложенное изм.: ", np.round(F_fake_def, 3))
+```
+
+```{python}
+assert len(F_fake_dyn) == len(F_fake_def) == 6
+assert np.all((F_fake_dyn > 2 / 3) & (F_fake_dyn < 1)) and np.all((F_fake_def > 2 / 3) & (F_fake_def < 1))
+print(f"✓ дополнительное задание: средняя верность на FakeManilaV2 — динамическая {F_fake_dyn.mean():.3f}, "
+      f"с отложенным измерением {F_fake_def.mean():.3f}")
+```
+
+## Контрольные вопросы
+
+1. Почему телепортация не нарушает принцип отсутствия сигналов?
+2. Почему для телепортации нужно ровно два классических бита?
+3. Что произойдёт, если Боб применит коррекцию до получения битов наугад?
+4. Как обмен запутанностью используется в квантовых повторителях?
