@@ -1,0 +1,449 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР02_Матрица_плотности_POVM/решение.qmd, затем `labs.py build`.
+title: "ЛР2. Матрица плотности, POVM и различение состояний"
+jupyter: python3
+---
+
+**Лекции:** [I.3](../../Лекции/Часть_I/I.03_Матрица_плотности_POVM/лекция.qmd)–[I.4](../../Лекции/Часть_I/I.04_Составные_системы/лекция.qmd). **Стек:** NumPy, SciPy; Qiskit (`quantum_info`, `Isometry` или `UnitaryGate`).
+
+**Цель:** освоить смешанные состояния и частичный след; увидеть на практике, что POVM даёт больше проективных измерений и как оно реализуется расширением Наймарка.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции из заданий 1, 2 и 4 после проверки перенесите в `qlib/states.py` (дополните модуль из ЛР1), а проверки — в `tests/` (см. общие положения практикума).
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите формулу Хелстрома $P_{\text{succ}} = \frac12\big(1 + \lVert p_0\rho_0 - p_1\rho_1\rVert_1\big)$; при равных априорных вероятностях $P_{\text{succ}} = \frac12\big(1 + D(\rho_0, \rho_1)\big)$, где $D = \frac12\lVert\rho_0 - \rho_1\rVert_1$;
+- для чистых состояний с перекрытием $c = \lvert\langle\psi_0\vert\psi_1\rangle\rvert$ покажите $P_{\text{succ}} = \frac12\big(1 + \sqrt{1 - c^2}\big)$.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import numpy as np
+import scipy.linalg as sla
+import matplotlib.pyplot as plt
+from scipy import stats
+
+from qiskit import QuantumCircuit
+from qiskit.quantum_info import DensityMatrix, Statevector, partial_trace as qk_partial_trace, state_fidelity
+from qiskit_aer import AerSimulator
+
+rng = np.random.default_rng(2026)
+sim = AerSimulator(seed_simulator=2026)
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+ket0, ket1 = np.array([1, 0], dtype=complex), np.array([0, 1], dtype=complex)
+
+
+def dag(A):
+    """Эрмитово сопряжение (можно заменить своей функцией из qlib/linalg.py, ЛР1)."""
+    return A.conj().T
+
+
+def random_pure(d, rng):
+    """Случайное чистое состояние по мере Хаара (нормированный комплексный гауссов вектор, ЛР1)."""
+    v = rng.normal(size=d) + 1j * rng.normal(size=d)
+    return v / np.linalg.norm(v)
+
+
+def proj(psi):
+    """|ψ⟩⟨ψ|."""
+    return np.outer(psi, psi.conj())
+
+
+def counts_to_probs(counts, nbits):
+    """Словарь counts Qiskit → массив вероятностей исходов 0 … 2^nbits − 1 (индекс = int('q_{n-1}…q_0', 2))."""
+    p = np.zeros(2**nbits)
+    for key, c in counts.items():
+        p[int(key.replace(" ", ""), 2)] += c
+    return p / p.sum()
+```
+
+## Задание 1. Частичный след
+
+`partial_trace(rho, dims, keep)` через `reshape` и `einsum` для произвольного числа подсистем произвольных размерностей. Тесты: сравнение с `qiskit.quantum_info.partial_trace` (учтите порядок подсистем!); $\operatorname{Tr}_B(\rho_A\otimes\rho_B) = \rho_A$; приведённое состояние $\lvert\Phi^+\rangle$ равно $I/2$.
+
+```{python}
+def partial_trace(rho, dims, keep):
+    """Частичный след.
+
+    rho  — матрица на H_0 ⊗ H_1 ⊗ … (порядок np.kron: подсистема 0 — левый, старший множитель);
+    dims — размерности подсистем, например (2, 3, 4);
+    keep — номера подсистем, которые остаются (в порядке возрастания).
+    Возвращает матрицу prod(dims[keep]) × prod(dims[keep]).
+    """
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+**Проверка задания 1.** Сравнение с Qiskit на случайных состояниях трёх подсистем $2\times3\times4$ для всех вариантов `keep`. В Qiskit подсистема 0 — правый (младший) множитель, и `partial_trace` принимает номера подсистем, которые **выкидываются**.
+
+```{python}
+dims = (2, 3, 4)
+psi = random_pure(24, rng)
+rho = proj(psi)
+err = 0.0
+for keep in [(0,), (1,), (2,), (0, 1), (0, 2), (1, 2)]:
+    mine = partial_trace(rho, dims, list(keep))
+    # Qiskit: размерности в обратном порядке, наша подсистема i — это подсистема 2 - i
+    traced = [2 - i for i in range(3) if i not in keep]
+    ref = qk_partial_trace(DensityMatrix(rho, dims=dims[::-1]), traced).data
+    err = max(err, np.abs(mine - ref).max())
+assert err < 1e-12, err
+rA = proj(random_pure(3, rng))
+rB = proj(random_pure(5, rng))
+assert np.allclose(partial_trace(np.kron(rA, rB), (3, 5), [0]), rA)
+assert np.allclose(partial_trace(np.kron(rA, rB), (3, 5), [1]), rB)
+phi_plus = (np.kron(ket0, ket0) + np.kron(ket1, ket1)) / np.sqrt(2)
+assert np.allclose(partial_trace(proj(phi_plus), (2, 2), [0]), I2 / 2)
+assert np.allclose(partial_trace(proj(phi_plus), (2, 2), [1]), I2 / 2)
+print(f"✓ задание 1: совпадение с qiskit.quantum_info.partial_trace, ошибка {err:.1e}; Tr_B(ρ_A⊗ρ_B) = ρ_A; Φ⁺ → I/2")
+```
+
+## Задание 2. Случайные смешанные состояния
+
+Генераторы по мере Гильберта–Шмидта ($\rho = GG^\dagger/\operatorname{Tr}GG^\dagger$, $G$ — гинибровская матрица) и как приведённые состояния случайного чистого состояния на большей системе. Постройте гистограммы чистоты $\operatorname{Tr}\rho^2$ для $d = 2, 4, 8$. Проверьте границы $1/d \le \operatorname{Tr}\rho^2 \le 1$.
+
+*Справка для сравнения с теорией:* для приведённого состояния случайного чистого состояния на $\mathbb C^d\otimes\mathbb C^k$ среднее $\mathbb E\operatorname{Tr}\rho^2 = \frac{d + k}{dk + 1}$; мера Гильберта–Шмидта совпадает со случаем $k = d$, т. е. $\mathbb E\operatorname{Tr}\rho^2 = \frac{2d}{d^2 + 1}$.
+
+```{python}
+def random_rho_hs(d, rng):
+    """Случайная матрица плотности d×d по мере Гильберта–Шмидта."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def random_rho_induced(d, k, rng):
+    """Приведённое состояние случайного (по Хаару) чистого состояния на C^d ⊗ C^k (след по второму множителю)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def purity(rho):
+    return np.real(np.trace(rho @ rho))
+
+
+n_samples = 10**4
+# purity_hs[d], purity_ind[d] — массивы чистот n_samples состояний d×d
+# по мере ГШ и как приведённых состояний с k = d (d = 2, 4, 8)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 3, figsize=(11, 3.2))
+for a, d in zip(ax, (2, 4, 8)):
+    a.hist(purity_hs[d], bins=50, range=(1 / d, 1), density=True, alpha=0.6, label="мера ГШ")
+    a.hist(purity_ind[d], bins=50, range=(1 / d, 1), density=True, histtype="step", lw=1.5,
+           label="приведённые, $k = d$")
+    a.axvline(2 * d / (d**2 + 1), color="k", ls="--", lw=1, label="$2d/(d^2+1)$")
+    a.set_title(f"$d = {d}$")
+    a.set_xlabel(r"$\mathrm{Tr}\,\rho^2$")
+ax[0].set_ylabel("плотность")
+ax[2].legend(loc="upper right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+for d in (2, 4, 8):
+    rho = random_rho_hs(d, rng)
+    assert rho.shape == (d, d) and np.allclose(rho, dag(rho)) and abs(np.trace(rho) - 1) < 1e-12
+    assert np.linalg.eigvalsh(rho).min() > -1e-12
+    for p in (purity_hs[d], purity_ind[d]):
+        assert len(p) == n_samples
+        assert p.min() >= 1 / d - 1e-12 and p.max() <= 1 + 1e-12
+        mean_th = 2 * d / (d**2 + 1)
+        assert abs(p.mean() - mean_th) < 5 * p.std() / np.sqrt(len(p)), (d, p.mean(), mean_th)
+    pv = stats.ks_2samp(purity_hs[d], purity_ind[d]).pvalue
+    assert pv > 1e-4, f"при k = d распределения должны совпадать (d = {d}, p = {pv:.1e})"
+# приведённые состояния при другом k
+assert abs(purity(random_rho_induced(3, 1, rng)) - 1) < 1e-12, "при k = 1 приведённое состояние чистое"
+p_k = np.array([purity(random_rho_induced(2, 8, rng)) for _ in range(4000)])
+assert abs(p_k.mean() - 10 / 17) < 5 * p_k.std() / np.sqrt(len(p_k)), p_k.mean()
+print("✓ задание 2: средняя чистота (ГШ):",
+      {d: round(purity_hs[d].mean(), 4) for d in (2, 4, 8)},
+      f"; d = 2, k = 8: {p_k.mean():.4f}; границы 1/d ≤ Tr ρ² ≤ 1 выполнены")
+```
+
+## Задание 3. Неединственность разложения
+
+Постройте два разных ансамбля, оба дающих одно и то же $\rho = \operatorname{diag}(0{,}7;\ 0{,}3)$ (один — собственный, другой — из неортогональных состояний). Найдите унитарную матрицу, связывающую их (теорема Хьюстона–Йожи–Вуттерса).
+
+*Соглашение (как в лекции I.3, теорема 1.3):* ненормированные векторы $\lvert\tilde\psi_i\rangle = \sqrt{q_i}\lvert\psi_i\rangle$ второго ансамбля выражаются через векторы собственного $\lvert\tilde\varphi_j\rangle = \sqrt{p_j}\lvert\varphi_j\rangle$ как $\lvert\tilde\psi_i\rangle = \sum_j u_{ij}\lvert\tilde\varphi_j\rangle$; более короткий ансамбль дополняется нулевыми векторами.
+
+```{python}
+rho_target = np.diag([0.7, 0.3]).astype(complex)
+# ens_eig, ens_other — списки пар (вероятность, нормированный вектор состояния);
+# U_hjw — унитарная матрица u_ij из соглашения выше
+# ВАШ КОД
+raise NotImplementedError
+print("U =\n", np.round(U_hjw, 4))
+```
+
+```{python}
+def ens_rho(ens):
+    return sum(p * proj(v) for p, v in ens)
+
+
+def tilde(ens, m):
+    vecs = [np.sqrt(p) * np.asarray(v, dtype=complex) for p, v in ens]
+    return np.array(vecs + [np.zeros(2, dtype=complex)] * (m - len(vecs)))
+
+
+for ens in (ens_eig, ens_other):
+    assert abs(sum(p for p, _ in ens) - 1) < 1e-12
+    assert all(abs(np.linalg.norm(v) - 1) < 1e-12 for _, v in ens), "векторы должны быть нормированы"
+    assert np.allclose(ens_rho(ens), rho_target), "ансамбль не даёт diag(0,7; 0,3)"
+G_eig = np.array([[abs(np.vdot(u, v)) for _, v in ens_eig] for _, u in ens_eig])
+assert np.allclose(G_eig, np.eye(len(ens_eig))), "первый ансамбль должен быть собственным (ортонормированным)"
+ov = max(abs(np.vdot(u, v)) for i, (_, u) in enumerate(ens_other) for j, (_, v) in enumerate(ens_other) if i < j)
+assert ov > 1e-3, "во втором ансамбле нужны неортогональные состояния"
+m = max(len(ens_eig), len(ens_other))
+U_hjw = np.asarray(U_hjw)
+assert U_hjw.shape == (m, m) and np.allclose(U_hjw @ dag(U_hjw), np.eye(m))
+assert np.allclose(tilde(ens_other, m), U_hjw @ tilde(ens_eig, m)), "не выполнено ψ̃_i = Σ_j u_ij φ̃_j"
+print(f"✓ задание 3: оба ансамбля дают diag(0,7; 0,3); наибольшее перекрытие во втором {ov:.3f}; u унитарна ({m}×{m})")
+```
+
+## Задание 4. Расстояния
+
+Функции `trace_distance`, `fidelity` (явно укажите конвенцию: $F = \big(\operatorname{Tr}\sqrt{\sqrt\rho\,\sigma\sqrt\rho}\big)^2$). На $10^4$ случайных парах постройте диаграмму рассеяния $D$ от $F$ и наложите границы Фукса–ван де Граафа $1 - \sqrt F \le D \le \sqrt{1 - F}$.
+
+```{python}
+def sqrtm_psd(A):
+    """Квадратный корень неотрицательной эрмитовой матрицы."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def trace_distance(rho, sigma):
+    """D(ρ, σ) = ½‖ρ − σ‖₁."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def fidelity(rho, sigma):
+    """Верность с квадратом: F = (Tr √(√ρ σ √ρ))²."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+n_pairs = 10**4
+# D_mixed[i], F_mixed[i] — расстояние и верность для n_pairs пар случайных смешанных состояний кубита (мера ГШ);
+# D_pure, F_pure — то же для 300 пар случайных чистых состояний (для сравнения с верхней границей)
+# ВАШ КОД
+raise NotImplementedError
+
+f = np.linspace(0, 1, 400)
+fig, ax = plt.subplots(figsize=(5.5, 4.2))
+ax.plot(F_mixed, D_mixed, ".", ms=1.5, alpha=0.4, color="C0", label="смешанные (мера ГШ)")
+ax.plot(F_pure, D_pure, "x", ms=4, color="C3", label="чистые")
+ax.plot(f, 1 - np.sqrt(f), "k--", lw=1.2, label=r"$1-\sqrt{F}$")
+ax.plot(f, np.sqrt(1 - f), "k-", lw=1.2, label=r"$\sqrt{1-F}$")
+ax.set_xlabel("верность $F$")
+ax.set_ylabel("расстояние следа $D$")
+ax.legend(loc="lower left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+r0, rp = proj(ket0), proj((ket0 + ket1) / np.sqrt(2))
+assert abs(fidelity(r0, rp) - 0.5) < 1e-12, "конвенция: F(|0⟩, |+⟩) = 1/2 (верность с квадратом)"
+assert abs(trace_distance(r0, rp) - 1 / np.sqrt(2)) < 1e-12
+for _ in range(20):
+    a, b = random_rho_hs(3, rng), random_rho_hs(3, rng)
+    assert abs(fidelity(a, b) - state_fidelity(DensityMatrix(a), DensityMatrix(b))) < 1e-8
+    assert abs(fidelity(a, b) - fidelity(b, a)) < 1e-8
+assert len(D_mixed) == len(F_mixed) == n_pairs
+lo_viol = np.max(1 - np.sqrt(F_mixed) - D_mixed)
+hi_viol = np.max(D_mixed - np.sqrt(1 - F_mixed))
+assert lo_viol < 1e-9 and hi_viol < 1e-9, (lo_viol, hi_viol)
+assert np.allclose(D_pure, np.sqrt(1 - F_pure), atol=1e-7), "для чистых состояний D = √(1 − F)"
+print(f"✓ задание 4: F(|0⟩,|+⟩) = 1/2, совпадение со state_fidelity; на {n_pairs} парах границы выполнены "
+      f"(запас снизу {-lo_viol:.1e}, сверху {-hi_viol:.1e}); чистые пары лежат на √(1 − F)")
+```
+
+## Задание 5. Различение по Хелстрому
+
+Для $\lvert\psi_0\rangle = \lvert0\rangle$ и $\lvert\psi_1\rangle = \cos\alpha\lvert0\rangle + \sin\alpha\lvert1\rangle$, $\alpha\in[0, \pi/2]$:
+
+- найдите оптимальное измерение (проектор на положительную часть $\rho_0 - \rho_1$);
+- реализуйте его в Qiskit как поворот $R_y$ с последующим измерением в базисе $Z$;
+- смоделируйте на Aer ($10^4$ запусков на точку) и сравните с теорией $\frac12(1 + \sin\alpha)$.
+
+Априорные вероятности равны; исход 0 означает ответ «$\psi_0$».
+
+```{python}
+def psi_pair(alpha):
+    return ket0, np.cos(alpha) * ket0 + np.sin(alpha) * ket1
+
+
+def helstrom_projector(rho0, rho1, p0=0.5):
+    """Проектор Π₀ на положительную часть Γ = p₀ρ₀ − (1 − p₀)ρ₁ (ответ «ρ₀»)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def helstrom_circuit(alpha, j):
+    """Схема на 1 кубите: приготовить ψ_j (j = 0, 1) из |0⟩, оптимальное измерение Хелстрома
+    (поворот R_y и измерение в базисе Z); исход 0 — ответ «ψ₀»."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+alphas = np.linspace(0, np.pi / 2, 13)
+shots = 10**4
+# p_hel_sim[i] — доля верных ответов (среднее по ψ₀ и ψ₁) при alphas[i] по shots запусков на каждое состояние
+# ВАШ КОД
+raise NotImplementedError
+```
+
+```{python}
+err_proj = 0.0
+for a in alphas:
+    r0, r1 = (proj(v) for v in psi_pair(a))
+    Pi = helstrom_projector(r0, r1)
+    assert np.allclose(Pi @ Pi, Pi) and np.allclose(Pi, dag(Pi))
+    err_proj = max(err_proj, abs(0.5 * np.trace(Pi @ r0).real + 0.5 * np.trace((I2 - Pi) @ r1).real
+                                 - 0.5 * (1 + np.sin(a))))
+for _ in range(10):  # смешанные состояния и неравные априорные вероятности
+    r0, r1, p0 = random_rho_hs(3, rng), random_rho_hs(3, rng), rng.uniform(0.1, 0.9)
+    Pi = helstrom_projector(r0, r1, p0)
+    P = p0 * np.trace(Pi @ r0).real + (1 - p0) * np.trace((np.eye(3) - Pi) @ r1).real
+    err_proj = max(err_proj, abs(P - 0.5 * (1 + np.abs(np.linalg.eigvalsh(p0 * r0 - (1 - p0) * r1)).sum())))
+assert err_proj < 1e-10, err_proj
+# точная вероятность успеха схемы (без сэмплирования)
+err_circ = 0.0
+for a in alphas:
+    pr = [Statevector(helstrom_circuit(a, j).remove_final_measurements(inplace=False)).probabilities()
+          for j in (0, 1)]
+    err_circ = max(err_circ, abs(0.5 * (pr[0][0] + pr[1][1]) - 0.5 * (1 + np.sin(a))))
+assert err_circ < 1e-9, f"схема не реализует измерение Хелстрома (ошибка {err_circ:.2g})"
+theory_hel = 0.5 * (1 + np.sin(alphas))
+sigma = np.sqrt(theory_hel * (1 - theory_hel) / (2 * shots)) + 1e-4
+z = np.abs(p_hel_sim - theory_hel) / sigma
+assert len(p_hel_sim) == len(alphas) and z.max() < 5, z.round(1)
+print(f"✓ задание 5: формула Хелстрома (ошибка {err_proj:.1e}), схема оптимальна (ошибка {err_circ:.1e}); "
+      f"моделирование отклоняется от ½(1 + sin α) не более чем на {z.max():.1f}σ")
+```
+
+## Задание 6. Однозначное различение
+
+Для той же пары постройте трёхисходное POVM $\{E_0, E_1, E_?\}$, которое никогда не ошибается. *Контроль:* $P_{\text{succ}} = 1 - \cos\alpha$.
+
+- Реализуйте POVM через расширение Наймарка: дополните изометрию до унитарного оператора на двух кубитах и соберите схему.
+- Смоделируйте: доля ошибок должна быть 0 (с точностью до статистики), доля «не знаю» — $\cos\alpha$.
+- Постройте на одном графике $P_{\text{succ}}$ для Хелстрома и для однозначного различения.
+
+*Соглашение для схемы:* состояние подаётся на кубит 0, вспомогательный кубит 1 — в $\lvert0\rangle$; исход $k$ — число, записанное битами $q_1q_0$ (как в ключах `counts` Qiskit): $k = 0$ — ответ «$\psi_0$», $k = 1$ — «$\psi_1$», $k = 2$ — «не знаю», $k = 3$ не должен встречаться. В матрице $4\times4$ Qiskit (кубит 0 — младший) входное подпространство — столбцы 0 и 1.
+
+```{python}
+def usd_povm(alpha):
+    """Оптимальное POVM однозначного различения ψ₀, ψ₁ (равные априорные): [E_0, E_1, E_?]."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def naimark_unitary(povm):
+    """Унитарный 4×4 (порядок Qiskit) для POVM из ≤ 4 элементов ранга ≤ 1 на кубите:
+    столбцы 0, 1 — изометрия V|ψ⟩ = Σ_k ⟨m_k|ψ⟩ |k⟩, где E_k = |m_k⟩⟨m_k|; остальные — дополнение."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def povm_circuit(prep_angle, U):
+    """Приготовить R_y(prep_angle)|0⟩ на кубите 0, применить U к (q0, q1), измерить оба кубита."""
+    qc = QuantumCircuit(2, 2)
+    qc.ry(prep_angle, 0)
+    qc.unitary(U, [0, 1])
+    qc.measure([0, 1], [0, 1])
+    return qc
+
+
+# p_usd_sim[i], p_err_sim[i], p_dk_sim[i] — доли верных ответов, ошибок и «не знаю»
+# (среднее по ψ₀ и ψ₁) при alphas[i], по shots запусков на каждое состояние
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(8.5, 4))
+ag = np.linspace(0, np.pi / 2, 200)
+ax.plot(ag, 0.5 * (1 + np.sin(ag)), "C0-", lw=1.2, label=r"Хелстром, $(1+\sin\alpha)/2$")
+ax.plot(alphas, p_hel_sim, "o", color="C0", mfc="none", label="Хелстром, Aer")
+ax.plot(ag, 1 - np.cos(ag), "C1-", lw=1.2, label=r"однозначное, $1-\cos\alpha$")
+ax.plot(alphas, p_usd_sim, "s", color="C1", mfc="none", label="однозначное, Aer")
+ax.plot(alphas, p_dk_sim, "^", color="C2", mfc="none", label="«не знаю», Aer")
+ax.plot(alphas, p_err_sim, "kx", label="ошибки однозначного, Aer")
+ax.set_xlabel(r"$\alpha$")
+ax.set_ylabel("вероятность")
+ax.set_xticks([0, np.pi / 8, np.pi / 4, 3 * np.pi / 8, np.pi / 2], ["0", "π/8", "π/4", "3π/8", "π/2"])
+ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=9)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+for a in alphas:
+    E = usd_povm(a)
+    assert len(E) == 3
+    assert np.allclose(sum(E), I2) and all(np.linalg.eigvalsh(e).min() > -1e-10 for e in E)
+    r0, r1 = (proj(v) for v in psi_pair(a))
+    assert abs(np.trace(E[0] @ r1)) < 1e-10 and abs(np.trace(E[1] @ r0)) < 1e-10, "POVM ошибается"
+    P = 0.5 * np.trace(E[0] @ r0).real + 0.5 * np.trace(E[1] @ r1).real
+    assert abs(P - (1 - np.cos(a))) < 1e-10, f"POVM не оптимально: P = {P:.4f} при α = {a:.3f}"
+    U = naimark_unitary(E)
+    assert U.shape == (4, 4) and np.allclose(dag(U) @ U, np.eye(4))
+    for psi, rr in zip(psi_pair(a), (r0, r1)):   # распределение исходов схемы = Tr(E_k ρ)
+        out = np.abs(U[:, :2] @ psi) ** 2
+        assert np.allclose(out[:3], [np.trace(e @ rr).real for e in E]) and out[3] < 1e-12
+th_usd = 1 - np.cos(alphas)
+sig = np.sqrt(th_usd * (1 - th_usd) / (2 * shots)) + 1e-4
+z_usd = np.abs(p_usd_sim - th_usd) / sig
+z_dk = np.abs(p_dk_sim - np.cos(alphas)) / sig
+assert z_usd.max() < 5 and z_dk.max() < 5, (z_usd.round(1), z_dk.round(1))
+assert p_err_sim.max() < 5e-4, f"ошибок быть не должно: {p_err_sim.max():.1e}"
+print(f"✓ задание 6: POVM оптимально и не ошибается; доля ошибок в моделировании ≤ {p_err_sim.max():.0e}; "
+      f"P_succ и «не знаю» совпадают с 1 − cos α и cos α (≤ {max(z_usd.max(), z_dk.max()):.1f}σ)")
+```
+
+## Дополнительное задание (*)
+
+Трин-POVM (три состояния под углом 120° в плоскости $XZ$). Расширение Наймарка на два кубита; моделирование; распределение исходов для каждого из трин-состояний.
+
+Трин-состояния $\lvert\tau_k\rangle = \cos\frac{2\pi k}{6}\lvert0\rangle + \sin\frac{2\pi k}{6}\lvert1\rangle$, $k = 0, 1, 2$ (векторы Блоха через 120°); POVM $E_k = \frac23\lvert\tau_k\rangle\langle\tau_k\rvert$.
+
+```{python}
+# trine_states — список трёх векторов τ_k; trine_povm — список трёх E_k;
+# P_trine[j, k] — доля исхода k при входе τ_j (моделирование на Aer, shots запусков)
+# ВАШ КОД
+raise NotImplementedError
+print("P(k | τ_j):\n", P_trine.round(3))
+```
+
+```{python}
+assert np.allclose(sum(trine_povm), I2) and all(np.linalg.eigvalsh(e).min() > -1e-12 for e in trine_povm)
+for i in range(3):
+    for j in range(3):
+        cos_ang = abs(np.vdot(trine_states[i], trine_states[j])) ** 2
+        assert abs(cos_ang - (1 if i == j else 0.25)) < 1e-12, "векторы Блоха должны идти через 120°"
+P_th = np.array([[np.trace(e @ proj(t)).real for e in trine_povm] for t in trine_states])
+assert np.allclose(P_th, np.where(np.eye(3) > 0, 2 / 3, 1 / 6))
+z_tr = np.abs(P_trine - P_th) / np.sqrt(P_th * (1 - P_th) / shots)
+assert P_trine.shape == (3, 3) and z_tr.max() < 5, z_tr.round(1)
+print(f"✓ дополнительное задание: P(k|τ_j) = 2/3 при k = j и 1/6 иначе (отклонение ≤ {z_tr.max():.1f}σ)")
+```
+
+## Сдать
+
+`qlib/states.py` (дополненный), тесты, ноутбук, отчёт.
+
+## Контрольные вопросы
+
+1. Почему частичный след — единственное правильное описание подсистемы? Что не так с «условным состоянием»?
+2. Почему однозначное различение возможно только с вероятностью «не знаю» > 0?
+3. Сколько исходов может быть у экстремального POVM на кубите?
+4. В чём операциональный смысл расстояния следа?

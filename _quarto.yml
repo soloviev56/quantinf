@@ -110,6 +110,8 @@ website:
             href: Лабораторный_практикум.md
           - text: "ЛР1. Кубит на NumPy"
             href: Лабораторные/ЛР01_Кубит_на_NumPy/лабораторная.qmd
+          - text: "ЛР2. Матрица плотности и POVM"
+            href: Лабораторные/ЛР02_Матрица_плотности_POVM/лабораторная.qmd
 
 filters:
   - path: filters/lecture.lua
