@@ -1,0 +1,551 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР05_Синтез_и_стабилизаторы/решение.qmd, затем `labs.py build`.
+title: "ЛР5. Синтез и компиляция схем; стабилизаторная симуляция"
+jupyter: python3
+---
+
+**Лекции:** [I.8](../../Лекции/Часть_I/I.08_Схемы_и_универсальность/лекция.qmd)–[I.9](../../Лекции/Часть_I/I.09_Стабилизаторный_формализм/лекция.qmd). **Стек:** Qiskit (`qiskit.synthesis`, transpiler), Qiskit Aer (метод `extended_stabilizer`), Stim.
+
+**Цель:** увидеть цену дискретного универсального набора; понять, во что обходится компиляция под ограниченную связность; на практике почувствовать разницу между классически простыми (Клиффорд) и сложными схемами.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Табличный симулятор (задание 5 и дополнительное задание) после проверки перенесите в `qlib/stabilizer.py`, ZYZ-разложение — в `qlib/linalg.py` (если не сделали в ЛР1), а проверки — в `tests/` (см. общие положения практикума). Задания 6 и 7 измеряют время: числа зависят от компьютера, проверяется только правильность, а выводы — по форме кривых.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- запишите действие $H$, $S$, CNOT на паули-операторы при сопряжении;
+- покажите, что GHZ-состояние $\lvert000\rangle + \lvert111\rangle$ стабилизируется операторами $XXX$, $ZZI$, $IZZ$.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import time
+
+import numpy as np
+import matplotlib.pyplot as plt
+import stim
+
+from qiskit import QuantumCircuit, transpile
+from qiskit.circuit.library import QFTGate, RZGate
+from qiskit.circuit.random import random_circuit
+from qiskit.quantum_info import Operator, Statevector, Pauli
+from qiskit.synthesis import SolovayKitaevDecomposition
+from qiskit.transpiler import CouplingMap
+from qiskit_aer import AerSimulator
+from qiskit_ibm_runtime.fake_provider import FakeBrisbane
+
+rng = np.random.default_rng(2026)
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+
+
+def random_unitary(d, rng):
+    """Случайная унитарная матрица по мере Хаара (можно заменить своей из qlib, ЛР1)."""
+    A = (rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))) / np.sqrt(2)
+    Q, R = np.linalg.qr(A)
+    return Q * (np.diag(R) / np.abs(np.diag(R)))
+
+
+def rz(t):
+    return np.diag([np.exp(-1j * t / 2), np.exp(1j * t / 2)])
+
+
+def ry(t):
+    return np.array([[np.cos(t / 2), -np.sin(t / 2)], [np.sin(t / 2), np.cos(t / 2)]], dtype=complex)
+
+
+def random_clifford_layers(n, depth, rng):
+    """Случайная клиффордова схема из depth слоёв: «случайный H или S на каждом кубите + CNOT на случайных
+    непересекающихся парах». Слой — (кубиты с H, кубиты с S, массив пар (m, 2) для CNOT)."""
+    layers = []
+    for _ in range(depth):
+        is_h = rng.random(n) < 0.5
+        perm = rng.permutation(n)
+        layers.append((np.flatnonzero(is_h), np.flatnonzero(~is_h), perm[: 2 * (n // 2)].reshape(-1, 2)))
+    return layers
+
+
+def layers_to_ops(layers):
+    """Слои → список гейтов ('h', q), ('s', q), ('cx', c, t)."""
+    ops = []
+    for hq, sq, pairs in layers:
+        ops += [("h", int(q)) for q in hq] + [("s", int(q)) for q in sq]
+        ops += [("cx", int(c), int(t)) for c, t in pairs]
+    return ops
+
+
+def random_clifford_ops(n, depth, rng):
+    """Та же случайная схема сразу списком гейтов."""
+    return layers_to_ops(random_clifford_layers(n, depth, rng))
+
+
+def ops_to_qiskit(n, ops):
+    qc = QuantumCircuit(n)
+    for g, *q in ops:
+        getattr(qc, g)(*q)
+    return qc
+```
+
+# Часть А. Синтез и компиляция
+
+## Задание 1. ZYZ-разложение
+
+ZYZ-разложение (если не сделано в ЛР1*). Проверка на 1000 случайных унитарных операторах.
+
+Соглашение: $U = e^{i\alpha}R_z(\beta)R_y(\gamma)R_z(\delta)$, $R_z(t) = \operatorname{diag}(e^{-it/2}, e^{it/2})$, $R_y(t) = e^{-itY/2}$ (функции `rz`, `ry` в подготовке).
+
+```{python}
+def zyz_angles(U):
+    """Углы (α, β, γ, δ) с U = e^{iα} R_z(β) R_y(γ) R_z(δ) для унитарной 2×2."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+```{python}
+err1 = 0.0
+tests = [random_unitary(2, rng) for _ in range(1000)] + [I2, X, Y, Z, (X + Z) / np.sqrt(2), np.diag([1, 1j])]
+for U in tests:
+    al, be, ga, de = zyz_angles(U)
+    err1 = max(err1, np.abs(np.exp(1j * al) * rz(be) @ ry(ga) @ rz(de) - U).max())
+assert err1 < 1e-10, err1
+print(f"✓ задание 1: ZYZ-разложение на 1006 операторах (1000 случайных + особые случаи), ошибка {err1:.1e}")
+```
+
+## Задание 2. Соловей–Китаев
+
+С помощью `SolovayKitaevDecomposition` (базовые аппроксимации в наборе $\{H, T, T^\dagger\}$) приблизьте $R_z(\theta)$ для 50 случайных $\theta$ при глубине рекурсии 0…4.
+
+- Постройте ошибку (операторная норма с точностью до фазы) от числа гейтов и от числа T-гейтов.
+- Постройте T-count от $\log_2(1/\varepsilon)$ и сравните с оптимальным синтезом Росса–Селинджера ($\approx3\log_2(1/\varepsilon)$).
+
+*Версия Qiskit.* Функция `generate_basic_approximations` в Qiskit 2.3+ объявлена устаревшей: базовые аппроксимации строит сам класс — `SolovayKitaevDecomposition(basis_gates=["h", "t", "tdg"], depth=12)` (`depth` — длина слов базовой сети). Приближение: `sk.run(U, recursion_degree)` возвращает `QuantumCircuit`.
+
+Ошибка с точностью до фазы: $d(U, V) = \min_\varphi\lVert U - e^{i\varphi}V\rVert$ (операторная норма).
+
+```{python}
+def dist_up_to_phase(U, V):
+    """min_φ ‖U − e^{iφ} V‖ (операторная норма) для унитарных 2×2."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+thetas = rng.uniform(0, 2 * np.pi, 50)
+levels = [0, 1, 2, 3, 4]
+# eps_sk[i, k] — ошибка приближения R_z(thetas[i]) на глубине levels[k];
+# n_gates[i, k] — число гейтов в схеме, t_count[i, k] — число гейтов T и T†
+# ВАШ КОД
+raise NotImplementedError
+
+med = lambda a: np.median(a, axis=0)
+fig, ax = plt.subplots(1, 3, figsize=(12, 3.6))
+ax[0].loglog(n_gates.ravel(), eps_sk.ravel(), ".", alpha=0.25, color="C0")
+ax[0].loglog(med(n_gates), med(eps_sk), "o-", color="C3", label="медиана по уровням")
+ax[0].set_xlabel("число гейтов")
+ax[0].set_ylabel("ошибка $\\varepsilon$")
+ax[0].legend(fontsize=8)
+ax[1].loglog(t_count.ravel() + 1, eps_sk.ravel(), ".", alpha=0.25, color="C0")
+ax[1].loglog(med(t_count) + 1, med(eps_sk), "s-", color="C3", label="медиана по уровням")
+ax[1].set_xlabel("T-count + 1")
+ax[1].set_ylabel("ошибка $\\varepsilon$")
+ax[1].legend(fontsize=8)
+xs = np.linspace(1, 13, 50)
+ax[2].semilogy(np.log2(1 / med(eps_sk)), med(t_count), "o-", color="C3", label="Соловей–Китаев (медиана)")
+ax[2].semilogy(xs, 3 * xs, "k--", lw=1, label="Росс–Селинджер $3\\log_2(1/\\varepsilon)$")
+for k, lev in enumerate(levels):
+    ax[2].annotate(f"ур. {lev}", (np.log2(1 / med(eps_sk)[k]), med(t_count)[k]), textcoords="offset points",
+                   xytext=(-30, 4), fontsize=7)
+ax[2].set_ylim(1, 1.5e4)
+ax[2].set_xlabel("$\\log_2(1/\\varepsilon)$")
+ax[2].set_ylabel("T-count")
+ax[2].legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+U0 = random_unitary(2, rng)
+assert abs(dist_up_to_phase(U0, np.exp(0.9j) * U0)) < 1e-7
+assert abs(dist_up_to_phase(I2, Z) - np.sqrt(2)) < 1e-9
+for _ in range(20):
+    U, V = random_unitary(2, rng), random_unitary(2, rng)
+    brute = min(np.linalg.norm(U - np.exp(1j * f) * V, 2) for f in np.linspace(0, 2 * np.pi, 4001))
+    assert dist_up_to_phase(U, V) <= brute + 1e-9 and brute - dist_up_to_phase(U, V) < 1e-3   # шаг сетки по φ ~1.6e-3
+assert eps_sk.shape == n_gates.shape == t_count.shape == (50, 5)
+# пересчёт ошибки для нескольких θ по схемам из SolovayKitaevDecomposition
+for i in [0, 17, 49]:
+    U = RZGate(thetas[i]).to_matrix()
+    qc = SolovayKitaevDecomposition(basis_gates=["h", "t", "tdg"], depth=12).run(U, 2)
+    assert abs(dist_up_to_phase(U, Operator(qc).data) - eps_sk[i, 2]) < 1e-6
+m_eps, m_t = med(eps_sk), med(t_count)
+assert np.all(np.diff(m_eps) < 0) and np.all(np.diff(m_t) > 0), "ошибка должна падать, T-count — расти"
+assert m_eps[-1] < 3e-3 and np.all(t_count <= n_gates)
+ratio_rs = m_t[-1] / (3 * np.log2(1 / m_eps[-1]))
+assert ratio_rs > 10, ratio_rs
+print(f"✓ задание 2: медианная ошибка {m_eps[0]:.1e} → {m_eps[-1]:.1e} на уровнях 0…4, T-count {m_t[0]:.0f} → "
+      f"{m_t[-1]:.0f}; на уровне 4 это в {ratio_rs:.0f} раз больше, чем 3·log₂(1/ε)")
+```
+
+## Задание 3. Toffoli
+
+Проверьте численно стандартное разложение Toffoli на 6 CNOT и 7 $T/T^\dagger$. Сколько T-гейтов нужно для Toffoli с одним вспомогательным кубитом и измерением?
+
+*Соглашения.* В `toffoli_7t` кубиты 0, 1 — управляющие, 2 — целевой; разрешены только `h`, `t`, `tdg`, `cx`. В `toffoli_with_ancilla` — 4 кубита и 1 классический бит: кубиты 0, 1, 2 — как выше, кубит 3 — вспомогательный, входит в $\lvert0\rangle$ и должен вернуться в $\lvert0\rangle$; разрешены клиффордовы гейты, $T$, $T^\dagger$, измерения и `if_test`. Подсказка: вычислите логическое И управляющих во вспомогательный кубит (конструкция Джонса–Гидни, лекция I.8, §2.4), прибавьте его к цели и «раскомпьютируйте» измерением в базисе $X$ с классически управляемой поправкой.
+
+```{python}
+def toffoli_7t():
+    """Toffoli из 6 CNOT, 7 T/T† и 2 H."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def toffoli_with_ancilla():
+    """Toffoli на кубитах 0, 1 → 2 через вспомогательный кубит 3 и измерение (1 классический бит)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# t_count_ancilla — число гейтов T и T† в toffoli_with_ancilla()
+# ВАШ КОД
+raise NotImplementedError
+print(toffoli_7t().draw("text", fold=-1))
+print("T-count с вспомогательным кубитом:", t_count_ancilla)
+```
+
+```{python}
+CCX = np.eye(8)
+CCX[[3, 7]] = CCX[[7, 3]]                       # кубиты 0, 1 управляют кубитом 2 (порядок Qiskit)
+q7 = toffoli_7t()
+c7 = q7.count_ops()
+assert set(c7) <= {"h", "t", "tdg", "cx"} and c7.get("cx", 0) == 6 and c7.get("t", 0) + c7.get("tdg", 0) == 7
+assert np.allclose(Operator(q7).data, CCX), "toffoli_7t() — не Toffoli (сравнение без глобальной фазы)"
+qa = toffoli_with_ancilla()
+assert qa.num_qubits == 4 and qa.num_clbits == 1
+assert t_count_ancilla == qa.count_ops().get("t", 0) + qa.count_ops().get("tdg", 0)
+dm_sim = AerSimulator(method="statevector", seed_simulator=1)
+inputs = [Statevector.from_int(k, 8).data for k in range(8)]
+inputs += [np.kron(np.kron(v3, v2), v1) for v1, v2, v3 in
+           (rng.normal(size=(3, 2)) + 1j * rng.normal(size=(3, 2)) for _ in range(5))]
+worst = 1.0
+for v in inputs:
+    v = v / np.linalg.norm(v)
+    qc = QuantumCircuit(4, 1)
+    qc.initialize(np.kron([1, 0], v), range(4))
+    qc.compose(qa, inplace=True)
+    qc.save_density_matrix(pershot=True)
+    dms = dm_sim.run(qc, shots=32).result().data(0)["density_matrix"]
+    target = np.kron([1, 0], CCX @ v)
+    worst = min(worst, min(np.real(target.conj() @ np.asarray(d) @ target) for d in dms))
+assert worst > 1 - 1e-9, f"верность {worst}: схема не совпадает с Toffoli (или вспомогательный кубит не в |0⟩)"
+print(f"✓ задание 3: разложение 6 CNOT + 7 T точно равно Toffoli; со вспомогательным кубитом и измерением — "
+      f"T-count {t_count_ancilla}, верность на 13 входах и всех исходах измерения {worst:.6f}")
+```
+
+## Задание 4. Транспиляция
+
+Схемы QFT на 8 кубитах и случайные схемы глубины 20 на 8 кубитах скомпилируйте под (а) полный граф, (б) линейную цепочку, (в) фрагмент решётки heavy-hex с fake-бэкенда. Сравните число двухкубитных гейтов и глубину при `optimization_level = 0…3` (усреднить по 10 seed транспилятора).
+
+*Соглашения.* Базис для всех трёх графов один и тот же — `["cx", "rz", "sx", "x"]`, чтобы различалась только связность. Схема QFT — `QFTGate(8)`, добавленная в `QuantumCircuit(8)`; случайные схемы — `random_circuit(8, 20, max_operands=2, seed=s)`, по одной на каждый seed транспилятора $s = 0\ldots9$. Граф heavy-hex — `FakeBrisbane().coupling_map` (127 кубитов; транспилятор сам выберет фрагмент из 8 кубитов).
+
+```{python}
+coupling = {"полный": CouplingMap.from_full(8), "цепочка": CouplingMap.from_line(8),
+            "heavy-hex": FakeBrisbane().coupling_map}
+basis = ["cx", "rz", "sx", "x"]
+qft8 = QuantumCircuit(8)
+qft8.append(QFTGate(8), range(8))
+# cx_mean[circ][graph] и depth_mean[circ][graph] — массивы длины 4 (optimization_level = 0…3):
+# среднее по 10 seed число CX и глубина; circ ∈ {"QFT", "случайная"}, graph — ключи словаря coupling
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 4, figsize=(14, 3.4))
+markers = {"полный": "o-", "цепочка": "s--", "heavy-hex": "^-."}
+for j, (cname, what, data) in enumerate([("QFT", "число CX", cx_mean), ("QFT", "глубина", depth_mean),
+                                         ("случайная", "число CX", cx_mean), ("случайная", "глубина", depth_mean)]):
+    for gname in coupling:
+        ax[j].plot(range(4), data[cname][gname], markers[gname], mfc="none", label=gname)
+    ax[j].set_title(f"{cname}: {what}", fontsize=10)
+    ax[j].set_xlabel("optimization_level")
+    ax[j].set_xticks(range(4))
+ax[0].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for cname in cx_mean:
+    for gname in coupling:
+        print(f"{cname:9s} {gname:9s} CX: {np.round(cx_mean[cname][gname], 1)}   глубина: {np.round(depth_mean[cname][gname], 1)}")
+```
+
+```{python}
+for cname in ("QFT", "случайная"):
+    for gname in coupling:
+        c, d = np.asarray(cx_mean[cname][gname]), np.asarray(depth_mean[cname][gname])
+        assert c.shape == d.shape == (4,) and np.all(c > 0) and np.all(d > 0)
+        assert c[3] <= c[0] + 1e-9, f"{cname}, {gname}: уровень 3 не должен давать больше CX, чем уровень 0"
+    full, line, hh = (np.asarray(cx_mean[cname][g]) for g in ("полный", "цепочка", "heavy-hex"))
+    assert np.all(line >= full - 1e-9) and np.all(hh >= full - 1e-9), "ограниченная связность не может быть дешевле"
+# QFT без маршрутизации: 28 управляемых фаз по 2 CX (+ 4 SWAP по 3 CX в конце, если их не убрал транспилятор)
+assert 56 <= cx_mean["QFT"]["полный"][0] <= 68
+assert cx_mean["QFT"]["цепочка"][3] > 1.3 * cx_mean["QFT"]["полный"][3]
+print(f"✓ задание 4: QFT — CX на полном графе {cx_mean['QFT']['полный'][3]:.0f}, на цепочке "
+      f"{cx_mean['QFT']['цепочка'][3]:.0f}, на heavy-hex {cx_mean['QFT']['heavy-hex'][3]:.0f} (уровень 3)")
+```
+
+# Часть Б. Стабилизаторный формализм
+
+## Задание 5. Собственный табличный симулятор
+
+`qlib/stabilizer.py`: представление стабилизаторных генераторов двоичными векторами $(x\,|\,z)$ с фазой; обновление при $H$, $S$, CNOT. *Тест:* приготовление GHZ на $n = 3\ldots10$ кубитах даёт генераторы $XX\ldots X$, $Z_1Z_2$, …, $Z_{n-1}Z_n$.
+
+*Соглашения.* Класс `StabilizerState(n)` начинается в $\lvert0\ldots0\rangle$ (генераторы $Z_1, \ldots, Z_n$); метод `run(ops)` применяет список гейтов в формате `random_clifford_ops` (`('h', q)`, `('s', q)`, `('cx', c, t)`); `generators()` возвращает список строк вида `"+XXX"`, `"-ZZI"` (знак, затем буквы кубитов $0, 1, \ldots$ слева направо). Схема GHZ — `ghz_ops(n)`: $H$ на кубите 0, затем CNOT $(0,1), (1,2), \ldots$. Для дополнительного задания удобно сразу хранить и дестабилизаторы (таблица $2n\times2n$, Ааронсон–Готтесман, лекция I.9, §4).
+
+```{python}
+def ghz_ops(n):
+    return [("h", 0)] + [("cx", i, i + 1) for i in range(n - 1)]
+
+
+class StabilizerState:
+    """Табличное представление стабилизаторного состояния n кубитов."""
+
+    def __init__(self, n):
+        # ВАШ КОД
+        raise NotImplementedError
+
+    def h(self, a):
+        # ВАШ КОД
+        raise NotImplementedError
+
+    def s(self, a):
+        # ВАШ КОД
+        raise NotImplementedError
+
+    def cx(self, a, b):
+        # ВАШ КОД
+        raise NotImplementedError
+
+    def run(self, ops):
+        for g, *q in ops:
+            getattr(self, g)(*q)
+        return self
+
+    def generators(self):
+        """Стабилизаторные генераторы как строки '+XZI…' / '-…'."""
+        # ВАШ КОД
+        raise NotImplementedError
+
+
+print(StabilizerState(4).run(ghz_ops(4)).generators())
+```
+
+**Проверка задания 5.** GHZ для $n = 3\ldots10$ и 40 случайных клиффордовых схем на 5 кубитах: каждый генератор (со знаком) должен стабилизировать вектор состояния той же схемы, посчитанный в Qiskit, а генераторы — быть независимыми.
+
+```{python}
+def gf2_rank(M):
+    M = M.copy() % 2
+    rank = 0
+    for col in range(M.shape[1]):
+        piv = [i for i in range(rank, M.shape[0]) if M[i, col]]
+        if not piv:
+            continue
+        M[[rank, piv[0]]] = M[[piv[0], rank]]
+        for i in range(M.shape[0]):
+            if i != rank and M[i, col]:
+                M[i] ^= M[rank]
+        rank += 1
+    return rank
+
+
+def check_generators(gens, n, sv):
+    assert len(gens) == n and all(len(g) == n + 1 and g[0] in "+-" for g in gens)
+    for g in gens:
+        P = Pauli(g[1:][::-1])                     # в Qiskit кубит 0 — правый символ
+        val = sv.expectation_value(P) * (-1 if g[0] == "-" else 1)
+        assert abs(val - 1) < 1e-9, f"{g} не стабилизирует состояние"
+    bits = np.array([[c in "XY" for c in g[1:]] + [c in "ZY" for c in g[1:]] for g in gens], dtype=np.uint8)
+    assert gf2_rank(bits) == n, "генераторы зависимы"
+
+
+for n in range(3, 11):
+    gens = StabilizerState(n).run(ghz_ops(n)).generators()
+    expected = {"+" + "X" * n} | {"+" + "I" * i + "ZZ" + "I" * (n - i - 2) for i in range(n - 1)}
+    assert set(gens) == expected, (n, gens)
+for _ in range(40):
+    ops = random_clifford_ops(5, 6, rng)
+    check_generators(StabilizerState(5).run(ops).generators(), 5, Statevector(ops_to_qiskit(5, ops)))
+print("✓ задание 5: GHZ на 3…10 кубитах даёт XX…X и Z_iZ_{i+1}; на 40 случайных клиффордовых схемах "
+      "генераторы со знаками стабилизируют вектор состояния Qiskit")
+```
+
+## Задание 6. Масштабирование
+
+Случайные клиффордовы схемы на $n$ кубитах глубины $n$:
+
+- время Stim для $n = 10\ldots2000$;
+- время моделирования вектора состояний в Aer для $n = 10\ldots28$ (или до предела памяти).
+
+Постройте оба графика на одной оси.
+
+*Соглашения.* Схемы — `random_clifford_layers(n, n, rng)` (при $n = 2000$ это 6 млн гейтов: соберите схему Stim одной строкой текста, по строке `H 0 5 7 …`, `S …`, `CX …` на слой, и передайте в `stim.Circuit(text)`; поэлементный `circuit.append` из Python здесь на порядки медленнее самой симуляции) с измерением всех кубитов в конце; функции возвращают массив исходов формы `(shots, n)`, столбец $j$ — кубит $j$. Вектор состояния 28 кубитов занимает 4 ГБ, а время растёт как $2^n$ на гейт, поэтому здесь Aer — до $n = 22$ (продолжите до 24–26, если позволяют время и память: каждые 2 кубита — примерно ×4–5 по времени). Время меряйте `time.perf_counter()` вокруг одного вызова с `shots=1`.
+
+```{python}
+def run_stim(n, layers, shots):
+    """Выполнить схему (слои random_clifford_layers) в Stim с измерением всех кубитов; вернуть исходы (shots, n)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+sv_sim = AerSimulator(method="statevector", max_parallel_threads=1, seed_simulator=7)
+
+
+def run_aer_sv(n, layers, shots):
+    """То же в Aer (метод statevector); вернуть исходы (shots, n)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+n_stim = [10, 30, 100, 300, 1000, 2000]
+n_aer = [10, 12, 14, 16, 18, 20, 22]
+# t_stim[k], t_aer[k] — время одного запуска (shots=1) для n_stim[k] и n_aer[k], с
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6, 4))
+ax.loglog(n_stim, t_stim, "o-", label="Stim (сборка схемы и таблица)")
+ax.loglog(n_aer, t_aer, "s--", label="Aer, вектор состояния")
+ns = np.array([n for n in n_stim if n >= 300], dtype=float)
+ax.loglog(ns, t_stim[-1] * (ns / ns[-1]) ** 3, "k:", lw=1, label="$\\propto n^3$")
+ax.set_xlabel("число кубитов $n$ (глубина $n$)")
+ax.set_ylabel("время, с")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print("Stim:", dict(zip(n_stim, np.round(t_stim, 4))))
+print("Aer: ", dict(zip(n_aer, np.round(t_aer, 4))))
+```
+
+```{python}
+assert len(t_stim) == len(n_stim) and len(t_aer) == len(n_aer) and min(t_stim + t_aer) > 0
+assert max(n_stim) >= 1000 and max(n_aer) >= 20
+# правильность: обе функции на одной схеме дают распределение, совпадающее с точным
+layers = random_clifford_layers(4, 4, rng)
+probs = Statevector(ops_to_qiskit(4, layers_to_ops(layers))).probabilities()       # индекс = Σ b_j 2^j
+for f in (run_stim, run_aer_sv):
+    out = np.asarray(f(4, layers, 4000))
+    assert out.shape == (4000, 4)
+    freq = np.bincount(out @ (2 ** np.arange(4)), minlength=16) / 4000
+    zz = np.abs(freq - probs) / np.sqrt(probs * (1 - probs) / 4000 + 1e-12)
+    assert np.all(freq[probs < 1e-12] == 0) and zz.max() < 5, (f.__name__, zz.max())
+print(f"✓ задание 6: Stim и Aer воспроизводят точное распределение; Stim на {n_stim[-1]} кубитах — "
+      f"{t_stim[-1]:.2f} с, Aer на {n_aer[-1]} кубитах — {t_aer[-1]:.2f} с")
+```
+
+## Задание 7. Цена «магии»
+
+Добавьте $k$ гейтов $T$ в клиффордову схему на 40 кубитах. Измерьте время метода `extended_stabilizer` в Aer от $k = 0\ldots20$. Объясните рост сложности через стабилизаторный ранг.
+
+*Соглашения.* Схема — `random_clifford_ops(40, 8, rng)`, в которую вставлены $k$ гейтов $T$ на случайных кубитах в случайных местах, плюс измерение всех кубитов. Симулятор дан ниже: параметр `extended_stabilizer_metropolis_mixing_time` уменьшен с 5000 по умолчанию до 300, иначе один запуск при $k = 12$ идёт десятки секунд. Для каждого $k$ усредните время по 3 схемам (`shots=1`).
+
+```{python}
+ext_sim = AerSimulator(method="extended_stabilizer", max_parallel_threads=1, seed_simulator=11,
+                       extended_stabilizer_metropolis_mixing_time=300)
+
+
+def clifford_t_circuit(n, depth, k, rng):
+    """QuantumCircuit: random_clifford_ops(n, depth, rng) с k гейтами T в случайных местах + measure_all."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+k_list = list(range(0, 21, 2))
+# t_ext[j] — среднее по 3 схемам время одного запуска extended_stabilizer при k_list[j] гейтах T, с
+# ВАШ КОД
+raise NotImplementedError
+
+kk = np.array(k_list)
+fit = np.polyfit(kk[kk >= 6], np.log2(np.array(t_ext)[kk >= 6]), 1)
+fig, ax = plt.subplots(figsize=(5.8, 3.8))
+ax.semilogy(k_list, t_ext, "o", mfc="none", label="extended_stabilizer, 40 кубитов")
+ax.semilogy(kk, 2 ** np.polyval(fit, kk), "k--", lw=1, label=f"$\\propto 2^{{{fit[0]:.2f}k}}$ (подгонка при $k\\geq6$)")
+ax.set_xlabel("число гейтов $T$, $k$")
+ax.set_ylabel("время, с")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"наклон log₂(время) по k: {fit[0]:.3f}")
+```
+
+```{python}
+qc = clifford_t_circuit(6, 3, 5, rng)
+names = qc.count_ops()
+assert qc.num_qubits == 6 and names.get("t", 0) == 5
+assert set(names) <= {"h", "s", "cx", "t", "measure", "barrier"}
+assert clifford_t_circuit(40, 8, 0, rng).count_ops().get("t", 0) == 0
+assert len(t_ext) == len(k_list) and min(t_ext) > 0
+print(f"✓ задание 7: схемы с k гейтами T построены верно; время extended_stabilizer {t_ext[0]:.3f} с при k = 0 "
+      f"и {t_ext[-1]:.3f} с при k = 20")
+```
+
+## Дополнительное задание (*)
+
+Добавьте в свой симулятор измерения в базисе $Z$ (алгоритм CHP, детерминированные и случайные исходы). Сравните статистику исходов со Stim.
+
+```{python}
+def measure_z(state, a, rng):
+    """Измерить кубит a в базисе Z: вернуть исход 0/1 и обновить таблицу state (StabilizerState)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def sample_own(n, ops, shots, rng):
+    """Исходы (shots, n) измерения всех кубитов собственным симулятором."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+layers_cmp = random_clifford_layers(5, 8, rng)
+ops_cmp = layers_to_ops(layers_cmp)
+own = sample_own(5, ops_cmp, 3000, rng)
+st = run_stim(5, layers_cmp, 3000)
+idx = 2 ** np.arange(5)
+f_own, f_stim = (np.bincount(o @ idx, minlength=32) / 3000 for o in (own, st))
+fig, ax = plt.subplots(figsize=(7, 3.2))
+ax.bar(np.arange(32) - 0.2, f_own, width=0.4, label="собственный симулятор")
+ax.bar(np.arange(32) + 0.2, f_stim, width=0.4, label="Stim")
+ax.set_xlabel("исход (число $\\sum_j b_j 2^j$)")
+ax.set_ylabel("частота")
+ax.legend(fontsize=8, loc="upper center")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# GHZ: первый исход случаен, остальные ему равны
+ghz = np.array([[measure_z(s, q, rng) for q in range(6)] for s in (StabilizerState(6).run(ghz_ops(6)) for _ in range(400))])
+assert np.all(ghz == ghz[:, :1]) and 0.4 < ghz[:, 0].mean() < 0.6
+# детерминированные исходы: |0…0⟩ и X на части кубитов
+st0 = StabilizerState(4).run([("h", 1), ("s", 1), ("s", 1), ("h", 1)])        # HZH = X: кубит 1 в |1⟩
+assert [measure_z(st0, q, rng) for q in range(4)] == [0, 1, 0, 0]
+# повторное измерение даёт тот же исход
+st1 = StabilizerState(3).run([("h", 0), ("cx", 0, 2)])
+m1 = measure_z(st1, 0, rng)
+assert measure_z(st1, 0, rng) == m1 and measure_z(st1, 2, rng) == m1
+# статистика против точных вероятностей и Stim
+probs = Statevector(ops_to_qiskit(5, ops_cmp)).probabilities()
+zz = np.abs(f_own - probs) / np.sqrt(probs * (1 - probs) / 3000 + 1e-12)
+assert np.all(f_own[probs < 1e-12] == 0) and zz.max() < 5, zz.max()
+tv = 0.5 * np.abs(f_own - f_stim).sum()
+tv_typ = 0.5 * np.sum(np.sqrt(2 * probs * (1 - probs) / 3000))     # порядок TV двух независимых выборок
+assert tv < 2 * tv_typ + 0.01, (tv, tv_typ)
+print(f"✓ дополнительное задание: CHP-измерение верно на GHZ и детерминированных исходах; распределение исходов "
+      f"согласуется с точным (≤ {zz.max():.1f}σ), расстояние полной вариации до Stim {tv:.3f}")
+```
+
+## Контрольные вопросы
+
+1. Почему из теоремы Соловея–Китаева следует, что выбор конечного универсального набора не влияет на BQP?
+2. Почему число T-гейтов — главная метрика стоимости в отказоустойчивых вычислениях, а на NISQ-устройствах — нет?
+3. Как граф связности влияет на глубину QFT?
+4. Почему схемы Клиффорда могут создавать максимальную запутанность, но всё равно моделируются эффективно?
