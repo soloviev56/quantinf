@@ -1,0 +1,561 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР07_Шор_и_Гровер/решение.qmd, затем `labs.py build`.
+title: "ЛР7. Алгоритмы Шора и Гровера"
+jupyter: python3
+---
+
+**Лекции:** [I.13](../../Лекции/Часть_I/I.13_Алгоритм_Шора/лекция.qmd)–[I.14](../../Лекции/Часть_I/I.14_Алгоритм_Гровера/лекция.qmd). **Стек:** Qiskit, Aer.
+
+**Цель:** собрать полный конвейер Шора (классика + квантовая часть + цепные дроби) для малых $N$ и честно оценить, почему это не демонстрация масштабирования; исследовать геометрию и оптимальность Гровера.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Цепные дроби, поиск порядка и схему Гровера после проверки перенесите в `qlib/algorithms.py` (там уже QFT и QPE из ЛР6), а проверки — в `tests/` (см. общие положения практикума). QFT в ячейке подготовки можно заменить своим из `qlib`.
+
+**Соглашения.** Порядок кубитов — как в Qiskit: кубит 0 — младший бит, целое число $x$ в регистре — $\sum_i x_i2^i$. Точные распределения считаются через `Statevector` (функция `exact_probs`), выборки — через `AerSimulator` с зерном `new_seed()` из общего генератора.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- разберите на бумаге $N = 21$, $a = 2$: порядок $r = 6$, $\gcd(2^3\pm1, 21) = 7$ и $3$;
+- выведите $P_{\text{succ}}(k) = \sin^2((2k + 1)\theta)$, $\sin\theta = \sqrt{M/N}$.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+from fractions import Fraction
+from math import ceil, floor, gcd, log2, pi, sqrt
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from qiskit import QuantumCircuit, transpile
+from qiskit.circuit.library import DiagonalGate, UnitaryGate
+from qiskit.quantum_info import Statevector
+from qiskit_aer import AerSimulator
+from qiskit_aer.noise import NoiseModel, depolarizing_error
+
+rng = np.random.default_rng(2026)
+sim = AerSimulator()
+
+
+def new_seed():
+    """Свежее зерно для запуска Aer из общего генератора rng: запуски воспроизводимы и независимы."""
+    return int(rng.integers(2 ** 31))
+
+
+def exact_probs(qc, qubits):
+    """Точное распределение исходов на кубитах qubits (индекс — целое, кубит qubits[0] — младший бит)."""
+    return Statevector(qc.remove_final_measurements(inplace=False)).probabilities(qubits)
+
+
+def qft_circuit(n, swaps=True):
+    """QFT на n кубитах, F|j⟩ = Σ_k e^{2πijk/2^n}|k⟩/√(2^n) (ЛР6; можно заменить своей функцией из qlib)."""
+    qc = QuantumCircuit(n)
+    for j in reversed(range(n)):
+        qc.h(j)
+        for k in reversed(range(j)):
+            qc.cp(2 * pi / 2 ** (j - k + 1), k, j)
+    if swaps:
+        for i in range(n // 2):
+            qc.swap(i, n - 1 - i)
+    return qc
+
+
+def controlled_unitary(U):
+    """Управляемый U как UnitaryGate на 1 + log2(dim U) кубитах; управляющий — первый в списке кубитов.
+    (Быстрее, чем UnitaryGate(U).control(1): Qiskit не синтезирует схему для управляемой версии.)"""
+    d = U.shape[0]
+    P0, P1 = np.diag([1, 0]), np.diag([0, 1])
+    return UnitaryGate(np.kron(np.eye(d), P0) + np.kron(U, P1))
+
+
+def random_3sat(n, n_clauses, rng):
+    """Случайная 3-КНФ: список клауз, клауза — 3 литерала ±(i+1) с различными переменными i ∈ {0, …, n−1}."""
+    clauses = []
+    for _ in range(n_clauses):
+        vars_ = rng.choice(n, 3, replace=False)
+        signs = rng.choice([-1, 1], 3)
+        clauses.append(tuple(int(s * (v + 1)) for s, v in zip(signs, vars_)))
+    return clauses
+
+
+def grover_measure(N, marked, j, rng):
+    """Исход измерения после j итераций Гровера (точное распределение, лекция I.14, (1.4)):
+    с вероятностью sin²((2j+1)θ) — равновероятно одно из решений, иначе — одно из остальных.
+    marked — множество решений (set целых)."""
+    theta = np.arcsin(sqrt(len(marked) / N))
+    if rng.random() < np.sin((2 * j + 1) * theta) ** 2:
+        return list(marked)[rng.integers(len(marked))]
+    while True:
+        x = int(rng.integers(N))
+        if x not in marked:
+            return x
+```
+
+# Часть А. Шор
+
+## Задание 1. Классическая часть
+
+Сведение факторизации к поиску порядка с классическим «оракулом порядка». Для $N = 15, 21, 33, 35$ найдите долю оснований $a$, дающих нетривиальный делитель. *Контроль:* $\ge 1/2$ для $N$ с двумя различными нечётными простыми множителями.
+
+Доля считается по $a\in\mathbb Z_N^*$ (взаимно простым с $N$, $1\le a < N$) — так формулируется оценка лекции I.13, (1.1). Отдельно найдите долю по всем $a\in[2, N - 2]$, где случайное $a$ с $\gcd(a, N) > 1$ тоже даёт делитель.
+
+```{python}
+def order_classical(a, N):
+    """Порядок a по модулю N (наименьшее r ≥ 1 с a^r ≡ 1), перебором — «классический оракул порядка»."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def factor_from_order(a, r, N):
+    """Нетривиальный делитель N по порядку r основания a или None (r нечётно или a^{r/2} ≡ −1)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def shor_classical(N, a):
+    """Конвейер Шора с классическим оракулом порядка: делитель или None."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+Ns = [15, 21, 33, 35]
+# good_frac[N] — доля a ∈ Z_N^*, для которых factor_from_order даёт делитель;
+# good_frac_all[N] — доля a ∈ [2, N−2], для которых shor_classical даёт делитель
+# ВАШ КОД
+raise NotImplementedError
+for N in Ns:
+    print(f"N = {N}: доля по Z_N^* = {good_frac[N]:.3f}, по всем a ∈ [2, N−2] = {good_frac_all[N]:.3f}")
+```
+
+```{python}
+assert order_classical(2, 21) == 6 and order_classical(7, 15) == 4 and order_classical(1, 15) == 1
+assert factor_from_order(2, 6, 21) in (3, 7) and factor_from_order(14, 2, 15) is None and factor_from_order(2, 3, 7) is None
+for N in Ns:
+    for a in range(2, N - 1):
+        d = shor_classical(N, a)
+        assert d is None or (1 < d < N and N % d == 0), (N, a, d)
+assert {N: round(float(good_frac[N]), 4) for N in Ns} == {15: 0.75, 21: 0.5, 33: 0.5, 35: 0.75}, good_frac
+assert all(good_frac[N] >= 0.5 for N in Ns) and all(good_frac_all[N] >= good_frac[N] for N in Ns)
+print(f"✓ задание 1: доля хороших оснований {', '.join(f'{good_frac[N]:.2f}' for N in Ns)} для N = 15, 21, 33, 35 "
+      f"(≥ 1/2); с учётом gcd(a, N) > 1 — {', '.join(f'{good_frac_all[N]:.2f}' for N in Ns)}")
+```
+
+## Задание 2. Квантовый поиск порядка
+
+Модульное умножение $U_a\lvert y\rangle = \lvert ay\bmod N\rangle$ реализуйте как перестановочную матрицу (`UnitaryGate` или `permutation`). Затем QPE:
+
+- $N = 15$, $a = 7$ ($r = 4$);
+- $N = 21$, $a = 2$ ($r = 6$), $2n$ вспомогательных кубитов.
+
+Постройте распределение исходов; пики должны быть около $k\cdot2^t/r$.
+
+*Соглашения.* $n = \lceil\log_2N\rceil$ (функция `N.bit_length()`), рабочий регистр — $n$ кубитов, $U_a$ на базисных $y\ge N$ действует тождественно. Вспомогательные кубиты $0,\dots,t-1$ (кубит $k$ управляет $U_a^{2^k} = U_{a^{2^k}\bmod N}$), рабочий регистр — кубиты $t,\dots,t+n-1$ в состоянии $\lvert1\rangle$; затем обратное QFT на вспомогательных и измерение в биты $0,\dots,t-1$. Для обоих $N$ берите $t = 2n$. Управляемые операторы — через `controlled_unitary` из подготовки.
+
+```{python}
+def modmul_matrix(a, N, n):
+    """Перестановочная матрица 2^n × 2^n: |y⟩ → |a·y mod N⟩ при y < N, |y⟩ → |y⟩ при y ≥ N."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def order_finding_circuit(a, N, t):
+    """QPE для U_a: t вспомогательных кубитов + n рабочих в |1⟩; измерение в биты 0…t−1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+cases = {(15, 7): 4, (21, 2): 6}
+# p_order[(N, a)] — точное распределение исходов m (массив длины 2^t, t = 2n);
+# counts_order[(N, a)] — словарь исходов Aer, 2000 запусков
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 3.4))
+for axi, ((N, a), r) in zip(ax, cases.items()):
+    T = len(p_order[(N, a)])
+    emp = np.zeros(T)
+    for key, c in counts_order[(N, a)].items():
+        emp[int(key, 2)] = c / 2000
+    axi.plot(np.arange(T), p_order[(N, a)], "-", color="C0", lw=1, label="точно")
+    axi.plot(np.arange(T), emp, ".", color="k", ms=3, label="Aer, 2000 запусков")
+    for k in range(r):
+        axi.axvline(k * T / r, color="C3", ls=":", lw=0.8)
+    axi.set_title(f"$N = {N}$, $a = {a}$, $t = {int(log2(T))}$ (пунктир — $kT/r$)")
+    axi.set_xlabel("исход $m$")
+    axi.set_ylabel("вероятность")
+    axi.set_ylim(0, 1.4 * p_order[(N, a)].max())
+    axi.legend(fontsize=8, loc="upper center", ncol=2)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+for (a, N) in [(7, 15), (2, 21), (4, 33)]:
+    n = N.bit_length()
+    U = modmul_matrix(a, N, n)
+    assert U.shape == (2 ** n, 2 ** n) and np.allclose(U @ U.T, np.eye(2 ** n))
+    assert all(U[(a * y) % N, y] == 1 for y in range(N)) and all(U[y, y] == 1 for y in range(N, 2 ** n))
+    assert np.allclose(np.linalg.matrix_power(U, order_classical(a, N)), np.eye(2 ** n))
+for (N, a), r in cases.items():
+    p = np.asarray(p_order[(N, a)])
+    T = len(p)
+    assert T == 2 ** (2 * N.bit_length()) and abs(p.sum() - 1) < 1e-9
+    near = sum(p[(int(round(k * T / r)) + d) % T] for k in range(r) for d in (-1, 0, 1))
+    assert near > 0.9, (N, near)
+    emp = np.zeros(T)
+    for key, c in counts_order[(N, a)].items():
+        emp[int(key, 2)] = c / 2000
+    tv = 0.5 * np.abs(emp - p).sum()
+    assert tv < 2 * 0.5 * np.sum(np.sqrt(p * (1 - p) / 2000)) + 0.02, tv
+assert np.allclose(p_order[(15, 7)][[0, 64, 128, 192]], 0.25)
+near21 = sum(p_order[(21, 2)][(int(round(k * 1024 / 6)) + d) % 1024] for k in range(6) for d in (-1, 0, 1))
+print(f"✓ задание 2: N = 15, a = 7 — четыре пика по 1/4 в m = 0, 64, 128, 192; N = 21, a = 2 — "
+      f"вероятность в окрестности ±1 от kT/6: {near21:.3f}; выборки Aer согласуются с точным распределением")
+```
+
+## Задание 3. Цепные дроби
+
+Собственная реализация разложения и подходящих дробей. Найдите вероятность восстановить $r$ за один запуск и среднее число запусков до успеха.
+
+*Соглашения.* Восстановление по исходу $m$: перебираются подходящие дроби $p/q$ к $m/2^t$ со знаменателями $q < N$, ответ — первое $q$ с $a^q\equiv1\pmod N$ (иначе `None`). Вариант `multiples=True` проверяет также $2q$ и $3q$ (лекция I.13, §3.2). Вероятность за один запуск считайте по точному распределению из задания 2, среднее число запусков — выборкой исходов из него (2000 повторений).
+
+```{python}
+def cf_expansion(p, q):
+    """Цепная дробь p/q = [a0; a1, a2, …] (p, q — целые, q > 0)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def convergents(cf):
+    """Подходящие дроби [(p0, q0), (p1, q1), …] для цепной дроби cf."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def order_from_measurement(m, t, a, N, multiples=False):
+    """Порядок r по исходу m QPE (t вспомогательных кубитов) или None."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# p_one[(N, a)], p_mult[(N, a)] — вероятность восстановить r за один запуск (без проверки кратных / с ней);
+# mean_runs[(N, a)] — среднее число запусков до успеха (без проверки кратных) по 2000 повторениям
+# ВАШ КОД
+raise NotImplementedError
+for key in cases:
+    print(f"N = {key[0]}, a = {key[1]}: P(r за один запуск) = {p_one[key]:.3f}, с проверкой 2q, 3q — {p_mult[key]:.3f}, "
+          f"среднее число запусков {mean_runs[key]:.2f}")
+```
+
+```{python}
+assert cf_expansion(415, 93) == [4, 2, 6, 7] and cf_expansion(3, 8) == [0, 2, 1, 2]
+for _ in range(200):
+    q = int(rng.integers(1, 10 ** 6))
+    p = int(rng.integers(0, 3 * q))
+    conv = convergents(cf_expansion(p, q))
+    assert Fraction(*conv[-1]) == Fraction(p, q)
+    for (h1, k1), (h2, k2) in zip(conv, conv[1:]):
+        assert abs(h2 * k1 - h1 * k2) == 1                         # соседние подходящие дроби
+assert order_from_measurement(64, 8, 7, 15) == 4 and order_from_measurement(0, 8, 7, 15) is None
+assert order_from_measurement(171, 10, 2, 21) == 6                 # 171/1024 ≈ 1/6
+for (N, a), r in cases.items():
+    phi_r = sum(gcd(s, r) == 1 for s in range(r)) / r            # φ(r)/r
+    assert abs(p_one[(N, a)] - phi_r) < 0.02, (N, p_one[(N, a)], phi_r)
+    assert p_mult[(N, a)] > p_one[(N, a)] + 0.2
+    pp = p_one[(N, a)]
+    se = sqrt(1 - pp) / pp / sqrt(2000)                          # σ среднего геометрического распределения
+    assert abs(mean_runs[(N, a)] - 1 / pp) < 5 * se, (mean_runs[(N, a)], 1 / pp)
+print(f"✓ задание 3: цепные дроби верны; P(r за один запуск) = {p_one[(15, 7)]:.3f} и {p_one[(21, 2)]:.3f} "
+      f"(≈ φ(r)/r), с проверкой кратных — {p_mult[(15, 7)]:.3f} и {p_mult[(21, 2)]:.3f}; среднее число запусков "
+      f"{mean_runs[(15, 7)]:.2f} и {mean_runs[(21, 2)]:.2f}")
+```
+
+## Задание 4. Честная оценка
+
+В отчёте (1 страница) ответьте:
+
+- почему построение $U_a$ через перестановочную матрицу «знает ответ» и не масштабируется;
+- сколько кубитов и гейтов нужно при честной арифметике (схема Борегара, $2n + 3$ кубита);
+- как это соотносится с оценками Гидни–Экеро для RSA-2048.
+
+Ячейка ниже — подсобные числа для отчёта: сколько CX стоит управляемая перестановка $U_a$, скомпилированная как произвольный унитарный оператор, и формулы ресурсов из лекции I.13, §4.
+
+```{python}
+# cx_perm[N] — число CX в transpile(управляемый U_a на n + 1 кубитах, basis_gates=["cx", "u"],
+# optimization_level=1) для (N, a) = (15, 7) и (21, 2);
+# res[n_bits] = (кубитов по Борегару 2n + 3, Toffoli по Гидни–Экеро 0,3n³ + 0,0005n³log₂n,
+# логических кубитов по Гидни–Экеро 3n + 0,002n·log₂n) для n_bits ∈ (4, 5, 1024, 2048)
+# ВАШ КОД
+raise NotImplementedError
+print("CX в управляемом U_a, скомпилированном как произвольный унитарный оператор:", cx_perm)
+for nb, (qb, tof, lq) in res.items():
+    print(f"n = {nb:4d}: Борегар — {qb} кубитов; Гидни–Экеро — {tof:.2e} Toffoli, {lq:.0f} логических кубитов")
+```
+
+```{python}
+assert res[2048][0] == 4099 and res[5][0] == 13
+assert abs(res[2048][1] / 2.6e9 - 1) < 0.05 and abs(res[2048][2] - 6189) < 10
+assert cx_perm[21] > 2 * cx_perm[15] > 0
+print(f"✓ задание 4: управляемый U_a «по таблице» — {cx_perm[15]} CX (N = 15) и {cx_perm[21]} CX (N = 21); "
+      f"RSA-2048: {res[2048][0]} кубитов по Борегару, ≈{res[2048][1]:.1e} Toffoli по Гидни–Экеро")
+```
+
+# Часть Б. Гровер
+
+## Задание 5. Оракул по задаче
+
+Экземпляр 3-SAT на $n = 6\ldots10$ переменных; фазовый оракул по таблице истинности (`Diagonal`). Знайте, что построение не масштабируется.
+
+*Соглашения.* Переменная $i$ — бит $i$ целого $x$ (кубит $i$); литерал $+(i+1)$ — «$x_i$», $-(i+1)$ — «$\lnot x_i$». Схема Гровера: $H^{\otimes n}$, затем $k$ итераций «оракул `DiagonalGate((−1)^{tt})` + диффузия $H^{\otimes n}(2\lvert0\rangle\langle0\rvert - I)H^{\otimes n}$», измерение всех кубитов. Экземпляры: `random_3sat(n, round(4.3 * n), rng)`, повторять, пока число решений $M$ не окажется от 1 до 4. Число итераций $k^* = \lfloor\pi/(4\theta)\rfloor$, $\sin\theta = \sqrt{M/N}$.
+
+```{python}
+def sat_truth_table(clauses, n):
+    """Таблица истинности 3-КНФ: массив длины 2^n из 0/1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def grover_circuit(tt, k):
+    """Схема Гровера с фазовым оракулом по таблице tt и k итерациями; измерение всех n кубитов."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# sat[n] = (clauses, tt, k_opt, p_succ): экземпляр, таблица истинности, k* и точная вероятность получить
+# выполняющий набор после k* итераций (по Statevector), n = 6…10
+# ВАШ КОД
+raise NotImplementedError
+for n, (cl, tt, k_opt, ps) in sat.items():
+    print(f"n = {n:2d}: {len(cl)} клауз, M = {tt.sum()}, k* = {k_opt:2d}, P(выполняющий набор) = {ps:.4f}")
+```
+
+```{python}
+def brute_sat(clauses, n, x):
+    return all(any(((x >> (abs(l) - 1)) & 1) == (l > 0) for l in cl) for cl in clauses)
+
+assert sorted(sat) == list(range(6, 11))
+for n, (cl, tt, k_opt, ps) in sat.items():
+    assert all(tt[x] == brute_sat(cl, n, x) for x in range(2 ** n))
+    M = int(tt.sum())
+    theta = np.arcsin(sqrt(M / 2 ** n))
+    assert 1 <= M <= 4 and k_opt == floor(pi / (4 * theta))
+    assert abs(ps - np.sin((2 * k_opt + 1) * theta) ** 2) < 1e-9 and ps >= 1 - M / 2 ** n - 1e-9
+cl = random_3sat(7, 20, rng)
+tt7 = sat_truth_table(cl, 7)
+assert all(tt7[x] == brute_sat(cl, 7, x) for x in range(128))
+print(f"✓ задание 5: таблицы истинности 3-SAT верны (n = 6…10); после k* итераций P(успех) = "
+      f"{min(v[3] for v in sat.values()):.4f}…{max(v[3] for v in sat.values()):.4f} = sin²((2k*+1)θ)")
+```
+
+## Задание 6. Зависимость от числа итераций
+
+Вероятность успеха от $k = 0\ldots3\lceil\sqrt N\rceil$ для $M = 1, 2, 4$. Сравните с $\sin^2((2k + 1)\theta)$; покажите эффект «перекручивания».
+
+Здесь $n = 6$ ($N = 64$, $k\le24$), множество решений — $M$ случайных чисел, вероятность — точная (`exact_probs`) для схемы `grover_circuit`.
+
+```{python}
+n6, N6 = 6, 64
+ks6 = np.arange(0, 3 * ceil(sqrt(N6)) + 1)
+# p_iter[M] — массив вероятностей успеха для k из ks6 при M = 1, 2, 4
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(7, 3.6))
+kk = np.linspace(0, ks6[-1], 400)
+for (M, p), mk in zip(p_iter.items(), "os^"):
+    th = np.arcsin(sqrt(M / N6))
+    line, = ax.plot(kk, np.sin((2 * kk + 1) * th) ** 2, "-", lw=0.8)
+    ax.plot(ks6, p, mk, color=line.get_color(), ms=5, label=f"$M = {M}$")
+ax.set_xlabel("число итераций $k$")
+ax.set_ylabel("вероятность успеха")
+ax.set_title("$N = 64$: точки — схема, линии — $\\sin^2((2k+1)\\theta)$")
+ax.legend(loc="upper center", fontsize=8, ncol=3)
+ax.set_ylim(0, 1.3)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+for M in (1, 2, 4):
+    p = np.asarray(p_iter[M])
+    th = np.arcsin(sqrt(M / N6))
+    assert p.shape == ks6.shape and np.allclose(p, np.sin((2 * ks6 + 1) * th) ** 2, atol=1e-9)
+    k_best = int(np.argmax(p[: int(pi / (2 * th))]))
+    assert abs(k_best - pi / (4 * th) + 0.5) <= 1
+    assert p[2 * k_best + 1] < 0.5                    # перекручивание: при удвоенном k вероятность мала
+print(f"✓ задание 6: вероятность успеха совпадает с sin²((2k+1)θ) для M = 1, 2, 4, k = 0…{ks6[-1]}; "
+      f"первые максимумы при k = {[int(np.argmax(p_iter[M][: int(pi / (2 * np.arcsin(sqrt(M / N6))))])) for M in (1, 2, 4)]}, при удвоенном k — провал")
+```
+
+## Задание 7. Неизвестное $M$
+
+Реализуйте рандомизированную стратегию BBHT. Среднее число запросов от $\sqrt{N/M}$ — график в log-log масштабе.
+
+*Соглашения.* Алгоритм (лекция I.14, §3.1): $m = 1$, $\lambda = 6/5$; повторять: выбрать $j\in\{0,\dots,\lfloor m\rfloor - 1\}$ равновероятно, сделать $j$ итераций и измерить (функция `grover_measure` из подготовки — точное распределение, проверенное в задании 6), проверить ответ одним классическим запросом; при неудаче $m\leftarrow\min(\lambda m, \sqrt N)$. Число запросов попытки — $j + 1$. Пары $(N, M)$ — как в лекции, по 1000 прогонов.
+
+```{python}
+def bbht(N, marked, rng, lam=6 / 5):
+    """BBHT: возвращает (найденное решение, число запросов)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+pairs = [(2 ** 10, 64), (2 ** 10, 16), (2 ** 12, 16), (2 ** 12, 4), (2 ** 14, 4), (2 ** 14, 1), (2 ** 16, 1), (2 ** 18, 1)]
+# q_bbht[i] — среднее число запросов по 1000 прогонам для pairs[i]; all_found — все ли ответы — решения
+# ВАШ КОД
+raise NotImplementedError
+
+xs7 = np.array([sqrt(N / M) for N, M in pairs])
+fig, ax = plt.subplots(figsize=(6, 3.6))
+ax.loglog(xs7, q_bbht, "o", label="BBHT, среднее по 1000 прогонам")
+ax.loglog(xs7, pi / 4 * xs7, "k--", lw=1, label=r"$\frac{\pi}{4}\sqrt{N/M}$ (известное $M$)")
+ax.set_xlabel(r"$\sqrt{N/M}$")
+ax.set_ylabel("число запросов")
+ax.legend(loc="upper left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+assert all_found and len(q_bbht) == len(pairs)
+ratio = np.asarray(q_bbht) / xs7
+slope7 = np.polyfit(np.log(xs7), np.log(q_bbht), 1)[0]
+assert np.all((ratio > 0.9) & (ratio < 2.6)), ratio
+assert 0.85 < slope7 < 1.05, slope7
+x0, q0 = bbht(1024, {5, 77}, rng)
+assert x0 in (5, 77) and q0 >= 1
+print(f"✓ задание 7: BBHT всегда находит решение; запросов / √(N/M) = {ratio.min():.2f}…{ratio.max():.2f}, "
+      f"наклон в log-log {slope7:.2f}")
+```
+
+## Задание 8. Шум
+
+Для $n = 3\ldots6$ найдите уровень деполяризующего шума на двухкубитных гейтах, при котором Гровер (оптимальное $k$) перестаёт выигрывать у случайного угадывания с тем же числом запросов.
+
+*Соглашения.* $M = 1$ (одно случайное решение). Схема Гровера из задания 5 транспилируется в базис `["cx", "u"]` (`optimization_level=1`); шум — `depolarizing_error(p2, 2)` после каждого CX, однокубитные гейты и измерения без ошибок. Вероятности — точно, через матрицу плотности (`AerSimulator(method="density_matrix", noise_model=...)` и `save_probabilities()` в конце транспилированной схемы без измерений). Классический перебор с $k$ запросами (и угадыванием ещё одной точки) успешен с вероятностью $(k + 1)/N$. Выигрыш при данном $p_2$ — $\max_{1\le k\le k^*}[P_k(p_2) - (k+1)/N]$; порог $p_2^*$ — где выигрыш обращается в ноль (найдите бисекцией по $\log p_2$ на $[10^{-5}, 0{,}5]$, относительная точность ~5 %).
+
+```{python}
+def grover_noisy_probs(n, tt, p2, k_max):
+    """Точные вероятности успеха P_k, k = 1…k_max, при деполяризующем шуме p2 на CX."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def grover_advantage(n, tt, p2):
+    """max_{1≤k≤k*} [P_k(p2) − (k+1)/N] при M = 1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+ns8 = [3, 4, 5, 6]
+# tt8[n] — таблица с одним случайным решением; p_star[i] — порог p2* для n = ns8[i];
+# cx_per_iter[i] — число CX в одной итерации (транспилированная схема с k = 1 минус схема с k = 0)
+# ВАШ КОД
+raise NotImplementedError
+for n, ps, cx in zip(ns8, p_star, cx_per_iter):
+    print(f"n = {n}: CX на итерацию {cx:3d}, порог p2* ≈ {ps:.2e}, p2*·(CX на итерацию) ≈ {ps * cx:.2f}")
+```
+
+```{python}
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.4))
+ax[0].semilogy(ns8, p_star, "o-")
+ax[0].set_xlabel("$n$")
+ax[0].set_ylabel("порог $p_2^*$")
+ax[0].set_title("ошибка CX, при которой выигрыш исчезает")
+p2_grid = np.logspace(-4, -0.5, 12)
+for n, mk in zip(ns8, "os^D"):
+    ax[1].semilogx(p2_grid, [grover_advantage(n, tt8[n], p) for p in p2_grid], mk + "-", ms=4, label=f"$n = {n}$")
+ax[1].axhline(0, color="k", lw=0.8)
+ax[1].set_xlabel("ошибка CX $p_2$")
+ax[1].set_ylabel("выигрыш у перебора")
+ax[1].legend(fontsize=8, loc="upper right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+p_star = np.asarray(p_star)
+assert p_star.shape == (4,) and np.all((p_star > 1e-5) & (p_star < 0.5))
+assert np.all(np.diff(p_star) < 0), "порог должен убывать с ростом n"
+assert np.all(np.diff(cx_per_iter) > 0)
+P0 = grover_noisy_probs(4, tt8[4], 1e-9, 3)
+th4 = np.arcsin(0.25)
+assert np.allclose(P0, np.sin((2 * np.arange(1, 4) + 1) * th4) ** 2, atol=1e-5)    # без шума — формула
+for n, ps in zip(ns8, p_star):
+    assert grover_advantage(n, tt8[n], 0.7 * ps) > 0 and grover_advantage(n, tt8[n], 1.4 * ps) < 0
+print(f"✓ задание 8: без шума P_k = sin²((2k+1)θ); порог p2* = {', '.join(f'{p:.1e}' for p in p_star)} "
+      f"для n = 3…6 убывает с ростом n")
+```
+
+## Дополнительное задание (*)
+
+Оценка амплитуды (оценка среднего функции на $2^n$ точках) — каноническая через QPE или итеративная. Постройте RMSE от числа запросов и сравните с классическим Монте-Карло: наклон $-1$ против $-1/2$.
+
+*Уточнение.* Среднеквадратичная ошибка **одного** запуска канонической оценки убывает медленнее $1/Q$: у ядра Фейера тяжёлые хвосты, и RMSE имеет наклон около $-0{,}4\ldots-0{,}5$ (лекция I.14, §6.2: $-0{,}36$ при $a = 0{,}3$). Наклон $-1$ даёт медиана нескольких запусков — постройте RMSE медианы 7 запусков (число запросов — $7(T - 1)$), а для сравнения — RMSE одного запуска.
+
+*Соглашения.* $n = 3$, $f(x)\in[0, 1]$ — случайные значения на 8 точках, $a = \frac18\sum_xf(x)$. Ошибка канонической оценки сильно зависит от того, где $a$ оказалось относительно сетки $\sin^2(\pi m/T)$ (например, при $a\approx0{,}5$ ошибка не меняется, пока сетка не станет мельче $\lvert a - 1/2\rvert$), поэтому RMSE усредняется по 10 случайным функциям: $\mathrm{RMSE} = \sqrt{\overline{\mathrm{MSE}}}$. $A$ — унитарный оператор на 4 кубитах (кубиты 0–2 — $x$, кубит 3 — «флаг»): $A\lvert0\rangle = \frac1{\sqrt8}\sum_x\lvert x\rangle(\sqrt{1 - f(x)}\lvert0\rangle + \sqrt{f(x)}\lvert1\rangle)$ (лекция I.14, (6.2); матрицу удобно собрать в NumPy). $Q = -AS_0A^\dagger S_\chi$, $S_0 = I - 2\lvert0\rangle\langle0\rvert$, $S_\chi = I - 2\Pi_1$ (флаг $= 1$). QPE для $Q$ с $t$ вспомогательными кубитами на входе $A\lvert0\rangle$, оценка $\tilde a = \sin^2(\pi m/T)$; $t = 2\ldots9$. RMSE — по точному распределению исходов (одного запуска) и выборкой 3000 медиан (7 запусков).
+
+```{python}
+f_list = [rng.random(8) for _ in range(10)]
+f_vals, a_true = f_list[0], f_list[0].mean()       # для проверки схемы
+
+
+def ae_operators(f_vals):
+    """(A, Q) как матрицы 16 × 16 (кубиты 0–2 — x, кубит 3 — флаг)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def ae_circuit(f_vals, t):
+    """Каноническая оценка амплитуды: t вспомогательных кубитов (0…t−1) + 4 кубита (t…t+3); измерение в биты 0…t−1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+t_ae = list(range(2, 10))
+# Q_one[i] = 2^t − 1, rmse_one[i] — RMSE одного запуска (по точному распределению);
+# Q_med[i] = 7(2^t − 1), rmse_med[i] — RMSE медианы 7 запусков (3000 выборок); rmse_mc_one[i], rmse_mc_med[i] —
+# RMSE Монте-Карло √(mean a(1−a)/Q) при тех же числах запросов; всё — среднее по функциям из f_list
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.loglog(Q_med, rmse_med, "D-", label="оценка амплитуды, медиана 7 запусков")
+ax.loglog(Q_one, rmse_one, "^:", label="оценка амплитуды, один запуск")
+ax.loglog(Q_med, rmse_mc_med, "s--", label="Монте-Карло")
+ax.set_xlabel("число запросов $Q$")
+ax.set_ylabel("RMSE оценки $a$")
+ax.legend(fontsize=8, loc="lower left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+A_, Q_ = ae_operators(f_vals)
+assert np.allclose(A_.T.conj() @ A_, np.eye(16)) and np.allclose(Q_.conj().T @ Q_, np.eye(16))
+assert abs(np.sum(np.abs(A_[8:, 0]) ** 2) - a_true) < 1e-12                     # Pr[флаг = 1] = a
+assert len(rmse_med) == len(rmse_one) == len(t_ae)
+th_a = np.arcsin(sqrt(a_true))
+for t in (3, 5):
+    T = 2 ** t
+    d = lambda ph: np.sin(pi * T * (ph - np.arange(T) / T)) ** 2 / (T ** 2 * np.sin(pi * (ph - np.arange(T) / T)) ** 2 + 1e-300)
+    ref = 0.5 * (d(th_a / pi) + d(1 - th_a / pi))
+    assert np.allclose(exact_probs(ae_circuit(f_vals, t), range(t)), ref, atol=1e-8)
+sl = lambda x, y: np.polyfit(np.log(x), np.log(y), 1)[0]
+s_med, s_one = sl(Q_med[2:], rmse_med[2:]), sl(Q_one[2:], rmse_one[2:])
+assert -1.25 < s_med < -0.8, s_med
+assert s_one > s_med + 0.2, (s_one, s_med)
+assert rmse_med[-1] < rmse_mc_med[-1] / 3
+print(f"✓ дополнительное задание: распределение исходов — смесь ядер Фейера для ±θ_a/π; наклон RMSE медианы 7 запусков "
+      f"{s_med:.2f}, одного запуска {s_one:.2f}, Монте-Карло −0.50; при Q = {Q_med[-1]}: {rmse_med[-1]:.1e} против "
+      f"{rmse_mc_med[-1]:.1e}")
+```
+
+## Контрольные вопросы
+
+1. Почему успешные эксперименты по «факторизации 15 и 21» ничего не говорят о масштабировании алгоритма Шора?
+2. Какая часть алгоритма Шора самая дорогая по ресурсам?
+3. Почему итерации Гровера нельзя «продолжать для надёжности»?
+4. Почему квадратичное ускорение может не дать практического выигрыша на отказоустойчивом компьютере?
