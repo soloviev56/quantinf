@@ -1,0 +1,660 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР06_Оракулы_QFT_QPE/решение.qmd, затем `labs.py build`.
+title: "ЛР6. Оракульные алгоритмы, QFT и QPE"
+jupyter: python3
+---
+
+**Лекции:** [I.11](../../Лекции/Часть_I/I.11_Оракульные_алгоритмы/лекция.qmd)–[I.12](../../Лекции/Часть_I/I.12_QFT_и_QPE/лекция.qmd). **Стек:** Qiskit, Aer.
+
+**Цель:** реализовать первые алгоритмы с доказуемым ускорением в модели запросов; разобраться с QFT и QPE, на которых держатся Шор и симуляция.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Конструктор оракулов, гауссово исключение над GF(2), QFT и QPE после проверки перенесите в `qlib/algorithms.py`, а проверки — в `tests/` (см. общие положения практикума): QFT и QPE понадобятся в ЛР7 и ЛР8.
+
+**Соглашения.** Порядок кубитов — как в Qiskit: кубит 0 — младший бит. Регистр $x$ из $n$ кубитов — кубиты $0,\dots,n-1$, $x = \sum_i x_i2^i$; выходной кубит $y$ битового оракула — кубит $n$, так что базисный вектор $\lvert x\rangle\lvert y\rangle$ имеет индекс $x + 2^ny$. Оракул в схеме — «чёрный ящик»: гейт с именем `oracle` (функция `as_oracle` в ячейке подготовки); число запросов проверка считает по числу таких гейтов. Зерно для запусков Aer берите из общего генератора: `sim.run(..., seed_simulator=new_seed())` — тогда запуски воспроизводимы и при этом независимы (с одним и тем же зерном повторный запуск той же схемы даёт те же исходы).
+
+## Допуск
+
+Письменно, до начала работы:
+
+- покажите, что фазовый оракул получается из битового с вспомогательным кубитом в $\lvert-\rangle$;
+- выведите распределение исходов QPE для фазы $\varphi$, не представимой $t$ битами.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+from math import ceil, log2, pi
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from qiskit import QuantumCircuit, transpile
+from qiskit.circuit.library import StatePreparation, UnitaryGate
+from qiskit.quantum_info import Operator, Statevector, random_statevector
+from qiskit_aer import AerSimulator
+from qiskit_ibm_runtime.fake_provider import FakeBrisbane
+
+rng = np.random.default_rng(2026)
+sim = AerSimulator()
+
+
+def new_seed():
+    """Свежее зерно для запуска Aer из общего генератора rng: запуски воспроизводимы и независимы."""
+    return int(rng.integers(2 ** 31))
+
+
+def as_oracle(obj, label="O_f"):
+    """Матрица (унитарная) или схема → «чёрный ящик»: гейт с именем 'oracle'."""
+    if isinstance(obj, QuantumCircuit):
+        qc = obj.copy(name="oracle")
+    else:
+        k = int(np.log2(obj.shape[0]))
+        qc = QuantumCircuit(k, name="oracle")
+        qc.unitary(obj, range(k))
+    return qc.to_gate(label=label)
+
+
+def n_queries(qc):
+    """Число запросов к оракулу в схеме."""
+    return qc.count_ops().get("oracle", 0)
+
+
+def ideal_counts(qc, shots, seed=None):
+    """Идеальный запуск схемы с измерениями только в конце (через Statevector): словарь исходов, как у Aer."""
+    meas = sorted((qc.find_bit(ins.clbits[0]).index, qc.find_bit(ins.qubits[0]).index)
+                  for ins in qc.data if ins.operation.name == "measure")
+    assert [c for c, _ in meas] == list(range(qc.num_clbits)), "измерения должны идти в биты 0, 1, …"
+    sv = Statevector(qc.remove_final_measurements(inplace=False))
+    sv.seed(seed)
+    return dict(sv.sample_counts(shots, qargs=[q for _, q in meas]))
+
+
+def exact_probs(qc, qubits):
+    """Точное распределение исходов на кубитах qubits (индекс — целое, кубит qubits[0] — младший бит)."""
+    return Statevector(qc.remove_final_measurements(inplace=False)).probabilities(qubits)
+
+
+def random_constant(n, rng):
+    return np.full(2 ** n, rng.integers(2))
+
+
+def random_balanced(n, rng):
+    tt = np.zeros(2 ** n, dtype=int)
+    tt[rng.permutation(2 ** n)[: 2 ** (n - 1)]] = 1
+    return tt
+
+
+def linear_oracle(s, b, n):
+    """Битовый оракул для f(x) = s·x ⊕ b схемой из CNOT и X (n + 1 кубитов; y — кубит n).
+    При s ≠ 0 функция сбалансирована, при s = 0 — постоянна."""
+    qc = QuantumCircuit(n + 1)
+    for i in range(n):
+        if (s >> i) & 1:
+            qc.cx(i, n)
+    if b:
+        qc.x(n)
+    return qc
+
+
+def bv_phase_oracle(s, n):
+    """Фазовый оракул (−1)^{s·x} на n кубитах: Z на кубитах, где бит s равен 1."""
+    qc = QuantumCircuit(n)
+    for i in range(n):
+        if (s >> i) & 1:
+            qc.z(i)
+    return qc
+
+
+def simon_oracle(s, n, rng, table_only=False):
+    """Оракул Саймона на 2n кубитах (x — 0…n−1, f(x) — n…2n−1) для 2-к-1 функции с f(x) = f(x ⊕ s),
+    и таблица значений f (для классического поиска коллизии).
+    f(x) = A·g(x) ⊕ c, где g(x) = x при x_j = 0 и x ⊕ s при x_j = 1 (j — младший единичный бит s),
+    A — случайная обратимая матрица над GF(2) (набор CNOT), c — случайный сдвиг.
+    table_only=True — только таблица f (быстрее, для классического опыта)."""
+    qc = QuantumCircuit(2 * n)
+    j = (s & -s).bit_length() - 1
+    for i in range(n):
+        qc.cx(i, n + i)                               # y ⊕= x
+    for i in range(n):
+        if (s >> i) & 1:
+            qc.cx(j, n + i)                           # y ⊕= s, если x_j = 1
+    ops = []
+    for _ in range(3 * n):                            # случайное обратимое линейное «перемешивание» выхода
+        a, b = rng.choice(n, 2, replace=False)
+        qc.cx(n + a, n + b)
+        ops.append((a, b))
+    c = int(rng.integers(2 ** n))
+    for i in range(n):
+        if (c >> i) & 1:
+            qc.x(n + i)
+    xs = np.arange(2 ** n)
+    g = np.where((xs >> j) & 1, xs ^ s, xs)
+    for a, b in ops:
+        g = g ^ (((g >> a) & 1) << b)
+    return (None if table_only else as_oracle(qc)), g ^ c
+
+
+def dft_matrix(N):
+    """F_N[k, j] = ω^{jk}/√N, ω = e^{2πi/N} (лекция I.12, (1.1))."""
+    j = np.arange(N)
+    return np.exp(2j * pi * np.outer(j, j) / N) / np.sqrt(N)
+
+
+def fejer(phi, t):
+    """Распределение исходов QPE (лекция I.12, (5.3))."""
+    T = 2 ** t
+    d = phi - np.arange(T) / T
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p = np.sin(pi * T * d) ** 2 / (T ** 2 * np.sin(pi * d) ** 2)
+    p[np.isclose(np.sin(pi * d), 0, atol=1e-13)] = 1.0
+    return p
+
+
+def circ_dist(m, T, phi):
+    """Расстояние |m/T − φ| по окружности [0, 1)."""
+    d = np.abs(np.asarray(m) / T - phi) % 1
+    return np.minimum(d, 1 - d)
+```
+
+# Часть А. Оракульные алгоритмы
+
+## Задание 1. Конструктор оракулов
+
+По таблице истинности $f:\{0,1\}^n\to\{0,1\}$ постройте битовый оракул $U_f\lvert x\rangle\lvert y\rangle = \lvert x\rangle\lvert y\oplus f(x)\rangle$ и фазовый оракул. Проверьте унитарность. Объясните, почему такое построение неэффективно в общем случае.
+
+```{python}
+def bit_oracle(tt):
+    """Матрица битового оракула (2^{n+1} × 2^{n+1}) по таблице истинности tt[x] = f(x) ∈ {0, 1}.
+    Индекс |x⟩|y⟩ — x + 2^n·y (y — кубит n, старший)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def phase_oracle(tt):
+    """Матрица фазового оракула (2^n × 2^n): |x⟩ → (−1)^{f(x)} |x⟩."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+```{python}
+minus = np.array([1, -1]) / np.sqrt(2)
+for n in (1, 2, 3, 4):
+    for _ in range(5):
+        tt = rng.integers(0, 2, 2 ** n)
+        N = 2 ** n
+        U, Ph = np.asarray(bit_oracle(tt)), np.asarray(phase_oracle(tt))
+        assert U.shape == (2 * N, 2 * N) and Ph.shape == (N, N)
+        assert np.allclose(U.conj().T @ U, np.eye(2 * N)) and np.allclose(Ph.conj().T @ Ph, np.eye(N))
+        for x in range(N):
+            for y in (0, 1):
+                e = np.zeros(2 * N)
+                e[x + N * y] = 1
+                assert np.isclose((U @ e)[x + N * (y ^ tt[x])], 1)        # определение O_f
+        # O_f (· ⊗ |−⟩) = O_f^± ⊗ |−⟩: y — старший кубит, поэтому |−⟩ стоит слева в np.kron
+        assert np.allclose(U @ np.kron(minus.reshape(2, 1), np.eye(N)), np.kron(minus.reshape(2, 1), Ph))
+AND = [0, 0, 0, 1]
+tof = QuantumCircuit(3)
+tof.ccx(0, 1, 2)
+assert np.allclose(bit_oracle(AND), Operator(tof).data) and np.allclose(phase_oracle(AND), np.diag([1, 1, 1, -1]))
+print("✓ задание 1: оракулы унитарны (n = 1…4, по 5 случайных f), O_f|x,y⟩ = |x, y ⊕ f(x)⟩, "
+      "O_f(|x⟩|−⟩) = (−1)^f(x)|x⟩|−⟩; для f = x₀∧x₁ битовый оракул — Toffoli, фазовый — CZ")
+```
+
+## Задание 2. Дойч–Йожа
+
+Дойч–Йожа для $n = 1\ldots8$ на случайных постоянных и сбалансированных функциях: один запрос, вероятность успеха 1 без шума. На fake-бэкенде постройте вероятность успеха от $n$.
+
+*Как устроено здесь.* Без шума оракул строится по таблице истинности (`as_oracle(bit_oracle(tt))`), схема считается точно через `Statevector` (функция `ideal_counts` — запуск с `shots` повторениями). На fake-бэкенде (`FakeBrisbane`, шумовая модель реального 127-кубитного устройства) случайный сбалансированный оракул по таблице истинности при $n = 8$ компилируется в десятки тысяч двухкубитных гейтов и результат — чистый шум, поэтому там используются сбалансированные функции $f(x) = s\cdot x\oplus b$ ($s\ne0$, схема из CNOT — `linear_oracle`) и постоянные ($s = 0$). Успех одного запуска — ответ «постоянная» при исходе $0\dots0$ для постоянной $f$ и ответ «сбалансированная» при любом другом исходе для сбалансированной. Реальное устройство IBM — по желанию, при наличии квоты; в автопроверку не входит.
+
+```{python}
+def dj_circuit(oracle, n):
+    """Схема Дойча–Йожи: n + 1 кубитов (x — 0…n−1, y — n), ровно один запрос к oracle,
+    измерение кубитов x в классические биты 0…n−1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def dj_decide(counts):
+    """По словарю исходов одного запуска (shots = 1) — 'постоянная' или 'сбалансированная'."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+ns_dj = list(range(1, 9))
+# p_zero[(n, тип)] — список вероятностей исхода 0…0 (точно, без шума) для 10 случайных функций типа
+# тип ∈ {"постоянная", "сбалансированная"}; correct_ideal — доля верных ответов dj_decide за один запуск
+# по всем этим функциям
+# ВАШ КОД
+raise NotImplementedError
+```
+
+```{python}
+backend = FakeBrisbane()
+fake_sim = AerSimulator.from_backend(backend)
+shots_fake = 2000
+# success_fake[i] — средняя по 3 постоянным и 3 сбалансированным функциям (s, b случайны) вероятность
+# успеха одного запуска на fake-бэкенде при n = ns_dj[i]
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6, 3.4))
+ax.plot(ns_dj, np.ones(len(ns_dj)), "k--", lw=1, label="без шума")
+ax.plot(ns_dj, success_fake, "o-", label="FakeBrisbane")
+ax.axhline(0.5, color="gray", lw=0.8, ls=":")
+ax.set_xlabel("$n$")
+ax.set_ylabel("вероятность успеха")
+ax.set_ylim(0.4, 1.05)
+ax.legend(loc="lower left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+for n in ns_dj:
+    assert len(p_zero[(n, "постоянная")]) == 10 and len(p_zero[(n, "сбалансированная")]) == 10
+    assert np.allclose(p_zero[(n, "постоянная")], 1) and np.allclose(p_zero[(n, "сбалансированная")], 0, atol=1e-12)
+    assert n_queries(dj_circuit(as_oracle(bit_oracle(random_balanced(n, rng))), n)) == 1
+assert correct_ideal == 1.0
+# проверка на свежих функциях: схема студента различает их за один запуск
+for n in (3, 6):
+    for kind, gen in (("постоянная", random_constant), ("сбалансированная", random_balanced)):
+        qc = dj_circuit(as_oracle(bit_oracle(gen(n, rng))), n)
+        assert dj_decide(ideal_counts(qc, 1, seed=7)) == kind
+success_fake = np.asarray(success_fake)
+assert success_fake.shape == (8,) and np.all((success_fake > 0.4) & (success_fake <= 1))
+assert success_fake[0] > 0.85 and success_fake[-1] < success_fake[0]
+print(f"✓ задание 2: без шума P(0…0) = 1 для постоянных и 0 для сбалансированных (n = 1…8), один запрос, "
+      f"доля верных ответов {correct_ideal:.2f}; FakeBrisbane: успех {success_fake[0]:.3f} (n = 1) → "
+      f"{success_fake[-1]:.3f} (n = 8)")
+```
+
+## Задание 3. Бернштейн–Вазирани
+
+Восстановите $s$ для $n$ до 16 за один запрос.
+
+Оракул — фазовый, $(-1)^{s\cdot x}$ на $n$ кубитах (`bv_phase_oracle` в подготовке, как «чёрный ящик» через `as_oracle`). Запуск — на `AerSimulator` без шума (схема клиффордова, Aer сам выберет стабилизаторный метод).
+
+```{python}
+def bv_circuit(oracle, n):
+    """Схема Бернштейна–Вазирани с фазовым оракулом на n кубитах: один запрос, измерение в биты 0…n−1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def bv_recover(counts):
+    """s (целое) по исходу одного запуска."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# found[n] — список пар (s, найденное s) для 5 случайных s при каждом n = 1…16 (shots = 1)
+# ВАШ КОД
+raise NotImplementedError
+```
+
+```{python}
+assert sorted(found) == list(range(1, 17))
+assert all(s == s_hat for n in found for s, s_hat in found[n]) and all(len(v) == 5 for v in found.values())
+for n in (5, 16):                                   # свежие s, включая крайние 0…0 и 1…1
+    for s in (0, 2 ** n - 1, int(rng.integers(2 ** n))):
+        qc = bv_circuit(as_oracle(bv_phase_oracle(s, n)), n)
+        assert n_queries(qc) == 1
+        assert bv_recover(sim.run(transpile(qc, sim), shots=1, seed_simulator=new_seed()).result().get_counts()) == s
+print(f"✓ задание 3: s восстановлено за один запрос во всех {sum(map(len, found.values()))} опытах (n = 1…16), "
+      f"например n = 16: s = {found[16][0][1]:016b}")
+```
+
+## Задание 4. Саймон
+
+Саймон для $n = 3\ldots10$ со случайным $s$.
+
+- Реализуйте сами гауссово исключение над GF(2).
+- Измерьте среднее число запусков до получения $n - 1$ линейно независимых уравнений. *Контроль:* $n + O(1)$.
+- Сравните с классической нижней оценкой $\Omega(2^{n/2})$.
+
+Оракул — `simon_oracle(s, n, rng)` из подготовки: гейт на $2n$ кубитах (вход — кубиты $0\ldots n-1$, выход — $n\ldots2n-1$) и таблица $f$ для классического опыта. Один «запуск» — одно выполнение схемы (`shots = 1`; удобнее сделать сразу несколько запусков с `memory=True` и брать исходы по очереди). Векторы над GF(2) храните как целые числа (бит $i$ — компонента $i$).
+
+```{python}
+def simon_circuit(oracle, n):
+    """Подпрограмма Саймона: 2n кубитов, один запрос, измерение кубитов x в биты 0…n−1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def gf2_insert(basis, v):
+    """Добавить вектор v (целое) в базис над GF(2); basis — dict {ведущий бит: вектор}.
+    Возвращает True, если ранг вырос."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def gf2_null_vector(basis, n):
+    """Единственный ненулевой s с y·s = 0 для всех y из базиса ранга n − 1 (гауссово исключение,
+    без перебора всех 2^n кандидатов)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def simon_solve(oracle, n, shots_per_call=64):
+    """Запускать подпрограмму, пока не наберётся n − 1 независимых уравнений. Возвращает (s, число запусков)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def classical_collision_queries(f_table, rng):
+    """Число случайных различных запросов к f до первой коллизии f(x) = f(x')."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+ns_simon = list(range(3, 11))
+trials = 40
+# runs[n] — список чисел запусков в trials опытах со случайным s; ok_simon — все ли s найдены верно;
+# q_class[n] — среднее число классических запросов до коллизии (200 опытов)
+# ВАШ КОД
+raise NotImplementedError
+
+E_n = lambda n: sum(1 / (1 - 2.0 ** (k - n + 1)) for k in range(n - 1))      # лекция I.11, (6.4)
+nn = np.arange(3, 11)
+fig, ax = plt.subplots(figsize=(6.4, 3.6))
+ax.semilogy(ns_simon, [np.mean(runs[n]) for n in ns_simon], "o", label="Саймон: среднее число запусков")
+ax.semilogy(nn, [E_n(int(n)) for n in nn], "-", color="C0", label="$E_n$ (лекция I.11, (6.4))")
+ax.semilogy(ns_simon, [q_class[n] for n in ns_simon], "s", color="C1", label="классика: поиск коллизии")
+ax.semilogy(nn, np.sqrt(pi * 2.0 ** nn / 2), "--", color="C1", label=r"$\sqrt{\pi 2^n/2}$")
+ax.set_xlabel("$n$")
+ax.set_ylabel("число запросов")
+ax.legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# гауссово исключение: свои тесты на случайных подпространствах
+for n in (3, 7, 12):
+    for _ in range(20):
+        s = int(rng.integers(1, 2 ** n))
+        basis = {}
+        while len(basis) < n - 1:
+            y = int(rng.integers(2 ** n))
+            if bin(y & s).count("1") % 2 == 0:
+                gf2_insert(basis, y)
+        assert gf2_null_vector(basis, n) == s
+b = {}
+assert gf2_insert(b, 0b101) and gf2_insert(b, 0b011) and not gf2_insert(b, 0b110) and not gf2_insert(b, 0)
+assert ok_simon, "s найдено неверно хотя бы в одном опыте"
+oracle, _ = simon_oracle(0b1011, 4, rng)
+assert n_queries(simon_circuit(oracle, 4)) == 1 and simon_solve(oracle, 4)[0] == 0b1011
+for n in ns_simon:
+    r = np.asarray(runs[n])
+    assert len(r) >= 20 and r.min() >= n - 1
+    tol = 5 * max(r.std(ddof=1), 0.5) / np.sqrt(len(r))
+    assert abs(r.mean() - E_n(n)) < tol, (n, r.mean(), E_n(n), tol)
+    if n >= 6:
+        assert 0.6 < q_class[n] / np.sqrt(pi * 2 ** n / 2) < 1.5, (n, q_class[n])
+excess = [np.mean(runs[n]) - n for n in ns_simon]
+slope = np.polyfit(ns_simon, np.log2([q_class[n] for n in ns_simon]), 1)[0]
+assert 0.35 < slope < 0.65, slope
+print(f"✓ задание 4: s найдено во всех опытах; среднее число запусков − n от {min(excess):+.2f} до {max(excess):+.2f} "
+      f"(n = 3…10, согласуется с E_n в пределах 5σ); классика: {q_class[10]:.0f} запросов при n = 10, "
+      f"наклон log₂(запросов) по n = {slope:.2f}")
+```
+
+# Часть Б. QFT и QPE
+
+## Задание 5. QFT
+
+- Собственная реализация (с финальными SWAP и без них). Проверьте совпадение с матрицей ДПФ. *Внимание к знаку:* $\mathrm{QFT}\lvert j\rangle = N^{-1/2}\sum_k e^{2\pi ijk/N}\lvert k\rangle$ соответствует `np.fft.ifft` с множителем $\sqrt N$.
+- Приближённое QFT: отбросьте повороты на углы $< \pi/2^m$. Постройте верность от $m$ для $n = 10$ и число гейтов от $m$.
+
+*Соглашения.* Схема — из гейтов `h`, `cp`, `swap`. Индекс $j$ базисного вектора — как в Qiskit (кубит 0 — младший бит), так что схема с финальными SWAP должна давать **в точности** матрицу `dft_matrix(N)`, а без SWAP — её с переставленными в обратном порядке битами выхода. Приближённое QFT $A_m$ (лекция I.12, §3): на каждом кубите не больше $m$ управляемых поворотов $R_2,\dots,R_{m+1}$, остальные (углы $< \pi/2^m$) отброшены. Верность — средняя по состояниям: $\bar F = (\lvert\operatorname{Tr}F^\dagger A_m\rvert^2 + N)/(N(N + 1))$.
+
+```{python}
+def qft_circuit(n, swaps=True, m=None):
+    """QFT на n кубитах (h, cp, swap); m — приближённое QFT (не больше m поворотов на кубит), None — точное."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+n_aqft, m_list = 10, list(range(1, 10))
+# fid_aqft[i] — средняя верность A_m при m = m_list[i] (n = 10), n_cp[i] — число гейтов cp в схеме,
+# err_aqft[i] — операторная норма ‖F − A_m‖ (с финальными SWAP в обеих)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.4))
+ax[0].semilogy(m_list[:-1], 1 - fid_aqft[:-1], "o-")
+ax[0].set_xlabel("$m$")
+ax[0].set_ylabel(r"$1 - \bar F$")
+ax[0].set_title("приближённое QFT, $n = 10$")
+ax[1].plot(m_list, n_cp, "s-", label="приближённое")
+ax[1].axhline(n_aqft * (n_aqft - 1) / 2, color="k", ls="--", lw=1, label="точное: $n(n-1)/2$")
+ax[1].set_xlabel("$m$")
+ax[1].set_ylabel("число гейтов $CR_k$")
+ax[1].legend(loc="lower right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+def bit_reverse_perm(n):
+    N = 2 ** n
+    rev = [int(f"{j:0{n}b}"[::-1], 2) for j in range(N)]
+    return np.eye(N)[rev]
+
+for n in range(1, 7):
+    N = 2 ** n
+    F = dft_matrix(N)
+    assert np.allclose(F, np.sqrt(N) * np.fft.ifft(np.eye(N), axis=0))           # знак: ifft, а не fft
+    qc = qft_circuit(n)
+    assert set(qc.count_ops()) <= {"h", "cp", "swap"}
+    assert np.allclose(Operator(qc).data, F), f"QFT с SWAP ≠ ДПФ при n = {n} (проверьте знак и порядок кубитов)"
+    assert np.allclose(Operator(qft_circuit(n, swaps=False)).data, bit_reverse_perm(n) @ F)
+    assert np.allclose(Operator(qft_circuit(n, m=n - 1)).data, F)
+n = n_aqft
+assert len(fid_aqft) == len(n_cp) == len(err_aqft) == 9
+assert np.all(n_cp == [sum(min(n - 1 - l, m) for l in range(n)) for m in m_list]), n_cp
+bound = [sum((n - k + 1) * 2 * np.sin(pi / 2 ** k) for k in range(m + 2, n + 1)) for m in m_list]   # (3.1)
+assert np.all(err_aqft <= np.array(bound) + 1e-9)
+ref = {3: 0.903, 4: 0.980, 5: 0.9963, 6: 0.9994, 7: 0.99992, 8: 0.999993, 9: 1.0}          # лекция I.12, §3
+assert all(abs(fid_aqft[m - 1] - v) < 6e-4 * (1 + 10 * (1 - v)) for m, v in ref.items()), fid_aqft
+assert np.all(np.diff(fid_aqft) > 0)
+m99 = m_list[int(np.argmax(fid_aqft > 0.99))]
+print(f"✓ задание 5: QFT = ДПФ (√N·ifft) при n = 1…6, без SWAP — с обратным порядком битов; n = 10: "
+      f"верность > 0,99 уже при m = {m99} ({n_cp[m99 - 1]} поворотов вместо 45), ‖F − A_m‖ не больше оценки (3.1)")
+```
+
+## Задание 6. QPE
+
+$U = P(2\pi\varphi)$, $t = 3\ldots10$ вспомогательных кубитов.
+
+- (а) $\varphi = k/2^t$ — результат детерминирован;
+- (б) $\varphi$ иррационально — вероятность ближайшей оценки $\ge 4/\pi^2\approx0{,}405$;
+- (в) вероятность ошибки не более $\varepsilon$ при $t = n + \lceil\log_2(2 + 1/(2\varepsilon))\rceil$ (N&C 5.2.1).
+
+*Соглашения.* Вспомогательные кубиты — $0,\dots,t-1$, кубит $k$ управляет $U^{2^k}$; целевой кубит — $t$, приготовлен в собственном состоянии $\lvert1\rangle$ ($P(\alpha)\lvert1\rangle = e^{i\alpha}\lvert1\rangle$). Исход $m$ — целое число из битов вспомогательных кубитов (кубит $k$ — бит $k$), оценка $\tilde\varphi = m/2^t$. Точное распределение — `exact_probs(qc, range(t))`. Ошибка в (в) — событие $\lvert m/T - \varphi\rvert\ge2^{-n}$ (расстояние по окружности, `circ_dist`).
+
+```{python}
+def qpe_circuit(phi, t):
+    """QPE для U = P(2πφ): t вспомогательных кубитов (0…t−1) + целевой кубит t в |1⟩; измерение в биты 0…t−1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+phi_irr = {"(√5−1)/2 − 1/2": (np.sqrt(5) - 1) / 2 - 0.5, "1/π": 1 / pi, "√2 − 1": np.sqrt(2) - 1}
+ts = list(range(3, 11))
+# (а) det_min[i] — минимум по k = 0…2^t − 1 вероятности исхода m = k при φ = k/2^t, t = ts[i] (до t = 8 — все k,
+#     дальше — 30 случайных k)
+# (б) p_best[name][i] — вероятность ближайшей к φT оценки при t = ts[i] для φ из phi_irr
+# (в) eps_cases = [(3, 0.1), (4, 0.05), (5, 0.01)]: t_need[j] — t по формуле, p_err_max[j] — максимум по
+#     30 случайным φ вероятности ошибки |m/T − φ| ≥ 2^−n
+eps_cases = [(3, 0.1), (4, 0.05), (5, 0.01)]
+# ВАШ КОД
+raise NotImplementedError
+```
+
+```{python}
+phi_show, t_show = phi_irr["(√5−1)/2 − 1/2"], 6
+counts = sim.run(transpile(qpe_circuit(phi_show, t_show), sim), shots=4000, seed_simulator=new_seed()).result().get_counts()
+emp = np.zeros(2 ** t_show)
+for key, c in counts.items():
+    emp[int(key, 2)] = c / 4000
+fig, ax = plt.subplots(1, 2, figsize=(11, 3.4))
+ax[0].bar(np.arange(64), exact_probs(qpe_circuit(phi_show, t_show), range(t_show)), color="C0", alpha=0.6,
+          label="точно (Statevector)")
+ax[0].plot(np.arange(64), emp, "k.", ms=4, label="Aer, 4000 запусков")
+ax[0].axvline(phi_show * 64, color="C3", ls="--", lw=1, label=r"$\varphi T$")
+ax[0].set_yscale("log")
+ax[0].set_xlabel("исход $m$")
+ax[0].set_ylabel("вероятность")
+ax[0].set_title(r"$\varphi = 0{,}118034$, $t = 6$")
+ax[0].legend(fontsize=8, loc="upper right")
+for (name, pb), mk in zip(p_best.items(), "os^"):
+    ax[1].plot(ts, pb, mk + "-", label=r"$\varphi = $" + name)
+ax[1].axhline(4 / pi ** 2, color="k", ls="--", lw=1, label=r"$4/\pi^2$")
+ax[1].set_xlabel("$t$")
+ax[1].set_ylabel("P(ближайшая оценка)")
+ax[1].set_ylim(0.3, 1.3)
+ax[1].legend(fontsize=8, loc="upper center", ncol=2)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# схема студента против формулы (5.3) на случайных φ
+for t in (3, 5, 8):
+    qc = qpe_circuit(0.3, t)
+    assert qc.num_qubits == t + 1
+    for phi in list(rng.random(3)) + [5 / 2 ** t]:
+        assert np.allclose(exact_probs(qpe_circuit(phi, t), range(t)), fejer(phi, t), atol=1e-9)
+assert len(det_min) == len(ts) and min(det_min) > 1 - 1e-9
+for name, phi in phi_irr.items():
+    pb = np.asarray(p_best[name])
+    assert np.allclose(pb, [fejer(phi, t)[int(np.round(phi * 2 ** t)) % 2 ** t] for t in ts], atol=1e-9)
+    assert pb.min() >= 4 / pi ** 2
+assert list(t_need) == [n_ + ceil(log2(2 + 1 / (2 * e))) for n_, e in eps_cases]
+assert all(p <= e for p, (_, e) in zip(p_err_max, eps_cases)), p_err_max
+pmin = min(min(v) for v in p_best.values())
+print(f"✓ задание 6: (а) φ = k/2^t — исход детерминирован (t = 3…10); (б) min P(ближайшая) = {pmin:.3f} ≥ 4/π²; "
+      f"(в) t = {t_need}, максимальная вероятность ошибки {np.round(p_err_max, 4).tolist()} ≤ ε")
+```
+
+## Задание 7. Итеративный QPE
+
+Итеративный QPE с одним вспомогательным кубитом и mid-circuit измерением (динамическая схема). Сравните число кубитов, глубину и точность со стандартным QPE.
+
+*Соглашения.* Кубит 0 — вспомогательный, кубит 1 — целевой в $\lvert1\rangle$; $t$ классических битов. Биты фазы $\varphi = 0.\varphi_1\varphi_2\dots\varphi_t$ определяются от младшего: на шаге $k = t, t-1,\dots,1$ — $H$, $C\text{-}U^{2^{k-1}}$, поправка $P(-\omega_k)$, $\omega_k = 2\pi\cdot0.0\varphi_{k+1}\dots\varphi_t$ по уже измеренным битам (через `if_test`), $H$, измерение (лекция I.12, §6). Бит $\varphi_k$ записывайте в классический бит $t - k$: тогда целое из классических битов — та же оценка $m$, что в задании 6. Между шагами вспомогательный кубит сбрасывается (`reset`).
+
+```{python}
+def iqpe_circuit(phi, t):
+    """Итеративный QPE для U = P(2πφ): 2 кубита, t классических битов, mid-circuit измерения и if_test."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+iqpe_cases = [(0.3, 6), (phi_irr["(√5−1)/2 − 1/2"], 6), (5 / 8, 3), (0.7, 8)]
+shots_iqpe = 4000
+basis = ["cx", "rz", "sx", "x", "measure", "reset"]
+# p_iqpe[i] — эмпирическое распределение исходов m (массив длины 2^t) для iqpe_cases[i], Aer, shots_iqpe запусков;
+# compare[name] = (число кубитов, глубина, число cx) после transpile(qc, basis_gates=basis, optimization_level=1)
+# для name ∈ {"QPE", "итеративный QPE"} при φ = 0.3, t = 6
+# ВАШ КОД
+raise NotImplementedError
+for name, (nq, d, ncx) in compare.items():
+    print(f"{name:16s}: кубитов {nq}, глубина {d}, CX {ncx}")
+```
+
+```{python}
+qc7 = iqpe_circuit(0.3, 6)
+ops7 = qc7.count_ops()
+assert qc7.num_qubits == 2 and qc7.num_clbits == 6
+assert ops7.get("if_else", 0) >= 1 and ops7.get("measure", 0) == 6, ops7
+tvs = []
+for (phi, t), p in zip(iqpe_cases, p_iqpe):
+    p, ref = np.asarray(p), fejer(phi, t)
+    assert p.shape == (2 ** t,) and abs(p.sum() - 1) < 1e-9
+    tv = 0.5 * np.abs(p - ref).sum()
+    tv_typ = 0.5 * np.sum(np.sqrt(ref * (1 - ref) / shots_iqpe))
+    assert tv < 2 * tv_typ + 0.01, (phi, t, tv, tv_typ)
+    tvs.append(tv)
+assert p_iqpe[2][5] == 1.0                                   # φ = 0.101₂: детерминированно 101
+assert compare["итеративный QPE"][0] == 2 and compare["QPE"][0] == 7
+assert compare["итеративный QPE"][2] < compare["QPE"][2]
+print(f"✓ задание 7: итеративный QPE на 2 кубитах воспроизводит распределение (5.3): расстояние полной вариации "
+      f"{max(tvs):.3f} и меньше; φ = 5/8 — исход 101 во всех запусках; CX: {compare['итеративный QPE'][2]} против "
+      f"{compare['QPE'][2]}")
+```
+
+## Дополнительное задание (*)
+
+Тест Адамара и swap-тест: оцените $\lvert\langle\psi|\varphi\rangle\rvert^2$ для случайных состояний трёх кубитов. Покажите, что ошибка убывает как $1/\sqrt{\text{shots}}$.
+
+*Соглашения.* Swap-тест: 7 кубитов (кубит 0 — вспомогательный, 1–3 — $\lvert\psi\rangle$, 4–6 — $\lvert\varphi\rangle$), $\Pr[0] = (1 + \lvert\langle\psi|\varphi\rangle\rvert^2)/2$. Тест Адамара: 4 кубита, вспомогательный кубит управляет $W = V_\psi^\dagger V_\varphi$, где $V_\psi$ — любой унитарный оператор с $V_\psi\lvert000\rangle = \lvert\psi\rangle$; две схемы (без $S^\dagger$ и с $S^\dagger$) дают $\operatorname{Re}$ и $\operatorname{Im}\langle\psi|\varphi\rangle$ (половина запусков на каждую схему). Оценка $\hat x^2$ квадрата величины $x = 2p - 1$ по $S$ запускам смещена: $\mathbb E\,\hat x^2 = x^2 + (1 - x^2)/S$, и это смещение $\propto1/S$ портит наклон; несмещённая оценка — $(\hat x^2 - 1/S)/(1 - 1/S)$. Состояния готовьте гейтом `StatePreparation` (из `qiskit.circuit.library`) или `qc.unitary`, но не `qc.initialize`: в `initialize` есть сброс, и Aer тогда моделирует каждый запуск заново вместо выборки из конечного состояния — в десятки раз медленнее. RMSE — по 100 повторениям при каждом числе запусков.
+
+```{python}
+psi_a = random_statevector(8, seed=11).data
+# у двух хааровских состояний |⟨ψ|φ⟩|² ~ 1/8 (часто ~10⁻³) — возьмём φ «рядом» с ψ, чтобы перекрытие было заметным
+psi_b = psi_a + random_statevector(8, seed=12).data
+psi_b /= np.linalg.norm(psi_b)
+F_true = abs(np.vdot(psi_a, psi_b)) ** 2
+
+
+def prep_unitary(psi):
+    """Унитарный V с V|0⟩ = psi (первый столбец — psi, остальные — дополнение QR)."""
+    M = np.eye(len(psi), dtype=complex)
+    M[:, 0] = psi
+    Q, R = np.linalg.qr(M)
+    return Q * (psi[0] / Q[0, 0] if abs(Q[0, 0]) > 1e-12 else 1)
+
+
+def swap_test_circuit(psi, phi):
+    """Swap-тест: измерение вспомогательного кубита в бит 0."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def hadamard_test_circuits(psi, phi):
+    """Пара схем теста Адамара (для Re и для Im ⟨ψ|φ⟩): измерение вспомогательного кубита в бит 0."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+shots_list = [100, 300, 1000, 3000, 10000, 30000]
+reps = 100
+# rmse_swap[k], rmse_had[k] — RMSE оценки |⟨ψ|φ⟩|² при shots_list[k] запусках (на тест), по reps повторениям
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6, 3.6))
+ax.loglog(shots_list, rmse_swap, "o-", label="swap-тест")
+ax.loglog(shots_list, rmse_had, "s--", label="тест Адамара")
+ax.loglog(shots_list, rmse_swap[0] * np.sqrt(shots_list[0] / np.array(shots_list)), "k:", lw=1,
+          label=r"$\propto 1/\sqrt{\mathrm{shots}}$")
+ax.set_xlabel("число запусков")
+ax.set_ylabel(r"RMSE оценки $|\langle\psi|\varphi\rangle|^2$")
+ax.legend(loc="lower left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# точные вероятности схем студента
+p0_swap = exact_probs(swap_test_circuit(psi_a, psi_b), [0])[0]
+assert abs(p0_swap - (1 + F_true) / 2) < 1e-9
+qre, qim = hadamard_test_circuits(psi_a, psi_b)
+ov = np.vdot(psi_a, psi_b)
+assert abs(exact_probs(qre, [0])[0] - (1 + ov.real) / 2) < 1e-9 and abs(exact_probs(qim, [0])[0] - (1 + ov.imag) / 2) < 1e-9
+# наклон — по S ≥ 1000: при малых S у оценки квадрата заметен вклад ∝ 1/S
+slopes = [np.polyfit(np.log(shots_list[2:]), np.log(np.asarray(r)[2:]), 1)[0] for r in (rmse_swap, rmse_had)]
+assert all(-0.72 < s_ < -0.33 for s_ in slopes), slopes
+sigma_swap = 2 * np.sqrt((1 - F_true ** 2) / 4 / shots_list[-1])      # σ оценки 2p̂ − 1
+assert rmse_swap[-1] < 2 * sigma_swap, (rmse_swap[-1], sigma_swap)
+print(f"✓ дополнительное задание: |⟨ψ|φ⟩|² = {F_true:.4f}; схемы дают P(0) = (1 + |⟨ψ|φ⟩|²)/2 и (1 + Re, Im ⟨ψ|φ⟩)/2; "
+      f"наклоны RMSE: swap-тест {slopes[0]:.2f}, тест Адамара {slopes[1]:.2f}")
+```
+
+## Контрольные вопросы
+
+1. Почему алгоритм Дойча–Йожи не даёт экспоненциального разделения с вероятностными классическими алгоритмами, а алгоритм Саймона даёт?
+2. Почему QFT не ускоряет вычисление классического БПФ?
+3. Что происходит в QPE, если на вход подано не собственное состояние, а их суперпозиция?
+4. Где в алгоритме Саймона «спрятана» классическая работа и почему она полиномиальна?
