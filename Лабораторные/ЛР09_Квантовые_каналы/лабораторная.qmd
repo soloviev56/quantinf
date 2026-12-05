@@ -1,0 +1,507 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР09_Квантовые_каналы/решение.qmd, затем `labs.py build`.
+title: "ЛР9. Квантовые каналы: Краус, Чой, Стайнспринг, твирлинг"
+jupyter: python3
+---
+
+**Лекции:** [II.1](../../Лекции/Часть_II/II.01_Квантовые_каналы/лекция.qmd)–[II.2](../../Лекции/Часть_II/II.02_Уравнение_Линдблада/лекция.qmd). **Стек:** NumPy; `qiskit.quantum_info` (`Kraus`, `Choi`, `Stinespring`, `SuperOp`) для сверки; cvxpy — по желанию.
+
+**Цель:** свободно переходить между представлениями канала и проверять физичность; понять, как произвольный шум сводится к каналу Паули.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции заданий 1–6 после проверки перенесите в `qlib/channels.py`, а проверки — в `tests/` (см. общие положения практикума). Частичный след в ячейке подготовки можно заменить своим из `qlib` (ЛР2).
+
+**Соглашения** (лекция II.1, «Обозначения»). Каналы задаются списком операторов Крауса `K` (матрицы $d_B\times d_A$). Матрица Чоя $J(\Phi) = \sum_{i,j}\lvert i\rangle\langle j\rvert\otimes\Phi(\lvert i\rangle\langle j\rvert)$ — ненормированная, вход — первый множитель (`np.kron`), $\operatorname{Tr}J = d_A$; тогда $\Phi(X) = \operatorname{Tr}_A[(X^{\mathsf T}\otimes I)J]$. Изометрия Стайнспринга $V = \sum_jK_j\otimes\lvert j\rangle_E$ (система — первый множитель). Стандартные каналы кубита: $\Delta_p(\rho) = (1-p)\rho + p\frac I2$, $\mathcal D_p(\rho) = (1-p)\rho + pZ\rho Z$, $\mathcal A_\gamma$ с $K_0 = \lvert0\rangle\langle0\rvert + \sqrt{1-\gamma}\lvert1\rangle\langle1\rvert$, $K_1 = \sqrt\gamma\lvert0\rangle\langle1\rvert$, обобщённое затухание $\mathcal A_{\gamma,p}$ — (1.1) лекции II.2 (релаксация к $\operatorname{diag}(p, 1-p)$).
+
+## Допуск
+
+Письменно, до начала работы:
+
+- покажите, что транспонирование — положительное, но не вполне положительное отображение;
+- выведите действие канала амплитудного затухания на вектор Блоха.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+from math import cos, pi, sin, sqrt
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.linalg import expm
+from qiskit.quantum_info import Choi, Kraus, Stinespring, SuperOp
+
+rng = np.random.default_rng(2026)
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+PAULIS = [I2, X, Y, Z]
+SWAP = np.eye(4, dtype=complex)[[0, 2, 1, 3]]
+phi_plus = np.array([1, 0, 0, 1], dtype=complex) / sqrt(2)
+
+
+def dag(A):
+    return A.conj().T
+
+
+def ket(i, d):
+    v = np.zeros(d, complex)
+    v[i] = 1
+    return v
+
+
+def ptrace(R, dims, keep):
+    """Частичный след по всем множителям, кроме keep (список индексов); можно заменить своим из qlib."""
+    n = len(dims)
+    R = R.reshape(dims + dims)
+    for i in sorted(set(range(n)) - set(keep), reverse=True):
+        R = np.trace(R, axis1=i, axis2=i + R.ndim // 2)
+    dk = int(np.prod([dims[i] for i in keep]))
+    return R.reshape(dk, dk)
+
+
+def random_channel(d_in, d_out, r):
+    """Случайный канал: r операторов Крауса d_out × d_in из случайной изометрии."""
+    G = rng.normal(size=(d_out * r, d_in)) + 1j * rng.normal(size=(d_out * r, d_in))
+    V = np.linalg.qr(G)[0].reshape(d_out, r, d_in)
+    return [V[:, k, :] for k in range(r)]
+
+
+def random_state(d):
+    G = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))
+    R = G @ dag(G)
+    return R / np.trace(R).real
+
+
+def random_unitary(d):
+    Q, R = np.linalg.qr(rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d)))
+    return Q * (np.diag(R) / np.abs(np.diag(R)))
+
+
+def bloch(rho):
+    return np.real([np.trace(rho @ P) for P in (X, Y, Z)])
+
+
+def tnorm(A):
+    """Следовая норма ‖A‖₁."""
+    return np.sum(np.linalg.svd(A, compute_uv=False))
+```
+
+## Задание 1. `qlib/channels.py`
+
+`kraus_to_choi`, `choi_to_kraus` (через спектральное разложение), `kraus_to_stinespring` ($V = \sum K_i\otimes\lvert i\rangle$), `stinespring_to_kraus`, `is_cp`, `is_tp`, `apply_channel`. Явно зафиксируйте нормировку матрицы Чоя. Тесты: циклы преобразований Kraus → Choi → Kraus сохраняют канал; сверка с `qiskit.quantum_info`.
+
+```{python}
+def apply_channel(K, rho):
+    """Φ(ρ) = Σ K_j ρ K_j†."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def kraus_to_choi(K):
+    """J = Σ_ij |i⟩⟨j| ⊗ Φ(|i⟩⟨j|), вход — первый множитель, Tr J = d_in (соглашение курса)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def choi_to_kraus(J, d_in, d_out, tol=1e-12):
+    """Минимальный набор операторов Крауса (их число = rank J) из спектрального разложения J."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def kraus_to_stinespring(K):
+    """Изометрия V = Σ_j K_j ⊗ |j⟩_E: матрица (d_out·r) × d_in."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def stinespring_to_kraus(V, d_out):
+    """Операторы Крауса K_j = (I ⊗ ⟨j|_E) V."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def is_cp(J, tol=1e-10):
+    """Вполне положительность по теореме Чоя: J ⪰ 0."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def is_tp(J, d_in, d_out, tol=1e-10):
+    """Сохранение следа: Tr_B J = I_A."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+```{python}
+def same_channel(K1, K2):
+    return np.allclose(kraus_to_choi(K1), kraus_to_choi(K2), atol=1e-10)
+
+
+n_ok = 0
+for d_in, d_out, r in ((2, 2, 1), (2, 2, 3), (2, 3, 2), (3, 2, 4), (4, 4, 5)):
+    K = random_channel(d_in, d_out, r)
+    J = kraus_to_choi(K)
+    assert J.shape == (d_in * d_out,) * 2 and abs(np.trace(J) - d_in) < 1e-10, "нормировка: Tr J = d_in"
+    assert is_cp(J) and is_tp(J, d_in, d_out)
+    K2 = choi_to_kraus(J, d_in, d_out)
+    assert len(K2) == np.linalg.matrix_rank(J, tol=1e-10) == min(r, d_in * d_out) and same_channel(K, K2)
+    V = kraus_to_stinespring(K)
+    assert V.shape == (d_out * r, d_in) and np.allclose(dag(V) @ V, np.eye(d_in))
+    assert same_channel(K, stinespring_to_kraus(V, d_out))
+    rho = random_state(d_in)
+    out = apply_channel(K, rho)
+    assert np.allclose(out, ptrace(np.kron(rho.T, np.eye(d_out)) @ J, [d_in, d_out], [1]))      # Φ(X) = Tr_A[(X^T ⊗ I) J]
+    assert np.allclose(out, ptrace(V @ rho @ dag(V), [d_out, r], [0]))                           # Φ(ρ) = Tr_E(VρV†)
+    assert np.allclose(J, Choi(Kraus(K)).data), "Чой не совпадает с qiskit.quantum_info.Choi"
+    assert np.allclose(V, Stinespring(Kraus(K)).data), "V не совпадает с qiskit.quantum_info.Stinespring"
+    n_ok += 1
+K = random_channel(2, 2, 2)
+assert not is_tp(kraus_to_choi([0.9 * k for k in K]), 2, 2) and is_cp(kraus_to_choi([0.9 * k for k in K]))
+assert not is_cp(SWAP) and is_tp(SWAP, 2, 2)
+print(f"✓ задание 1: {n_ok} случайных каналов (2→2, 2→3, 3→2, 4→4): Tr J = d_in, циклы Kraus→Choi→Kraus и "
+      f"Kraus→Stinespring→Kraus сохраняют канал, число операторов из choi_to_kraus = rank J; совпадение с Qiskit Choi и Stinespring")
+```
+
+## Задание 2. Транспонирование
+
+Постройте матрицу Чоя транспонирования (оператор SWAP) и покажите отрицательное собственное значение. Что произойдёт, если применить транспонирование к одной половине пары Белла?
+
+Для отображений, не являющихся каналами, операторов Крауса нет: напишите `choi_of_map(f, d_in)` для произвольного линейного отображения `f` (функция матрицы).
+
+```{python}
+def choi_of_map(f, d_in):
+    """J = Σ_ij |i⟩⟨j| ⊗ f(|i⟩⟨j|) для линейного отображения f."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# J_T — матрица Чоя транспонирования кубита, eig_T — её собственные значения;
+# rho_pt — (id ⊗ T)(|Φ+⟩⟨Φ+|), eig_pt — его собственные значения
+# ВАШ КОД
+raise NotImplementedError
+print("спектр J(T):", np.round(eig_T, 6), "  спектр (id ⊗ T)(Φ+):", np.round(eig_pt, 6))
+```
+
+```{python}
+K = random_channel(3, 2, 2)
+assert np.allclose(choi_of_map(lambda r: apply_channel(K, r), 3), kraus_to_choi(K))
+assert np.allclose(J_T, SWAP) and np.allclose(np.sort(eig_T), [-1, 1, 1, 1])
+assert np.allclose(rho_pt, SWAP / 2) and abs(np.trace(rho_pt) - 1) < 1e-12 and abs(eig_pt.min() + 0.5) < 1e-12
+singlet = np.array([0, 1, -1, 0]) / sqrt(2)
+assert abs(singlet @ rho_pt @ singlet + 0.5) < 1e-12
+ok_pos = all(np.linalg.eigvalsh(random_state(2).T).min() > -1e-12 for _ in range(200))
+assert ok_pos
+print(f"✓ задание 2: J(T) = SWAP, спектр {np.round(np.sort(eig_T), 3)}; (id ⊗ T)(Φ+) = SWAP/2 с собственным значением "
+      f"{eig_pt.min():.3f} на синглете — не состояние; на 200 случайных ρ транспонирование сохраняет положительность")
+```
+
+## Задание 3. Стандартные каналы
+
+Деполяризующий, фазовый, амплитудное затухание, обобщённое амплитудное затухание.
+
+- Найдите аффинное представление $\mathbf r\to M\mathbf r + \mathbf c$ на шаре Блоха.
+- Нарисуйте образ сферы Блоха (эллипсоид) для 3–4 значений параметра.
+- Найдите неподвижные точки.
+
+$M_{kl} = \frac12\operatorname{Tr}(\sigma_k\Phi(\sigma_l))$, $c_k = \frac12\operatorname{Tr}(\sigma_k\Phi(I))$ (II.1, (5.1)). Неподвижные точки — решения $M\mathbf r + \mathbf c = \mathbf r$ в шаре: `fixed_points` возвращает частное решение и базис ядра $M - I$ (если неподвижных точек много).
+
+```{python}
+def K_depol(p):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def K_deph(p):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def K_ad(g):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def K_gad(g, p):
+    """Обобщённое амплитудное затухание: релаксация к diag(p, 1 − p) (II.2, (1.1))."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def affine(K):
+    """(M, c): вектор Блоха r ↦ M r + c."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def fixed_points(M, c, tol=1e-10):
+    """(r0, N): r0 — частное решение (M − I) r = −c, N — матрица 3 × k, столбцы — базис ядра M − I (k = 0, если точка одна)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+channels = {
+    "деполяризующий $\\Delta_p$": (K_depol, [0.2, 0.5, 0.8], "p"),
+    "дефазировка $\\mathcal{D}_p$": (K_deph, [0.1, 0.25, 0.4], "p"),
+    "затухание $\\mathcal{A}_\\gamma$": (K_ad, [0.2, 0.5, 0.8], "\\gamma"),
+    "обобщённое $\\mathcal{A}_{\\gamma,0{,}8}$": (lambda g: K_gad(g, 0.8), [0.2, 0.5, 0.8], "\\gamma"),
+}
+u, v = np.meshgrid(np.linspace(0, 2 * pi, 19), np.linspace(0, pi, 10))
+sphere = np.array([np.cos(u) * np.sin(v), np.sin(u) * np.sin(v), np.cos(v)])
+fig = plt.figure(figsize=(9, 8.5))
+for k, (name, (fK, params, sym)) in enumerate(channels.items()):
+    ax = fig.add_subplot(2, 2, k + 1, projection="3d")
+    ax.plot_wireframe(*sphere, color="0.8", lw=0.4)
+    for par, col in zip(params, ("C0", "C1", "C3")):
+        M, c = affine(fK(par))
+        img = np.einsum("kl,lij->kij", M, sphere) + c[:, None, None]
+        ax.plot_wireframe(*img, color=col, lw=0.6)
+        ax.plot([], [], color=col, lw=2, label=f"${sym} = {par:g}$".replace(".", "{,}"))   # элемент легенды
+        r0, N = fixed_points(M, c)
+        if N.shape[1] == 0:
+            ax.scatter(*r0, color=col, edgecolor="k", s=45, depthshade=False, zorder=5)
+        elif par == params[0]:                                  # прямая неподвижных точек
+            ax.plot(*np.array([r0 - N[:, 0], r0 + N[:, 0]]).T, color="k", lw=2, zorder=5)
+    ax.set_title(name, fontsize=10)
+    ax.set_box_aspect((1, 1, 1))
+    ax.set_xlim(-1, 1); ax.set_ylim(-1, 1); ax.set_zlim(-1, 1)
+    ax.set_xticks([-1, 0, 1]); ax.set_yticks([-1, 0, 1]); ax.set_zticks([-1, 0, 1])
+    ax.set_xlabel("$x$"); ax.set_ylabel("$y$"); ax.set_zlabel("$z$")
+    ax.legend(fontsize=7, loc="upper left")
+plt.suptitle("Образы сферы Блоха; точки и чёрная прямая — неподвижные точки", fontsize=11)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+g, p = 0.4, 0.8
+expect = {
+    "Δ": (K_depol(0.3), np.diag([0.7, 0.7, 0.7]), [0, 0, 0]),
+    "D": (K_deph(0.2), np.diag([0.6, 0.6, 1.0]), [0, 0, 0]),
+    "A": (K_ad(g), np.diag([sqrt(1 - g), sqrt(1 - g), 1 - g]), [0, 0, g]),
+    "GAD": (K_gad(g, p), np.diag([sqrt(1 - g), sqrt(1 - g), 1 - g]), [0, 0, g * (2 * p - 1)]),
+}
+for name, (K, M_exp, c_exp) in expect.items():
+    J = kraus_to_choi(K)
+    assert is_cp(J) and is_tp(J, 2, 2), f"{name}: не канал"
+    M, c = affine(K)
+    assert np.allclose(M, M_exp) and np.allclose(c, c_exp), f"{name}: аффинное представление неверно"
+    rho = random_state(2)
+    r = bloch(rho)
+    assert np.allclose(bloch(apply_channel(K, rho)), M @ r + c)
+assert np.allclose(apply_channel(K_depol(0.37), np.diag([0.9, 0.1])), 0.63 * np.diag([0.9, 0.1]) + 0.37 * I2 / 2)
+assert np.allclose(kraus_to_choi(K_gad(g, 1.0)), kraus_to_choi(K_ad(g)))
+for K, r_exp, k_exp in ((K_depol(0.3), [0, 0, 0], 0), (K_ad(g), [0, 0, 1], 0), (K_gad(g, p), [0, 0, 2 * p - 1], 0)):
+    r0, N = fixed_points(*affine(K))
+    assert N.shape == (3, k_exp) and np.allclose(r0, r_exp)
+r0, N = fixed_points(*affine(K_deph(0.2)))
+assert N.shape == (3, 1) and np.allclose(np.abs(N[:, 0]), [0, 0, 1]) and np.allclose(r0[:2], 0)
+print("✓ задание 3: Δ_0,3: M = 0,7·I; D_0,2: diag(0,6; 0,6; 1); A_0,4: diag(0,775; 0,775; 0,6), c_z = 0,4; "
+      "A_{0,4; 0,8}: c_z = 0,24; неподвижные точки: центр, ось z, |0⟩, z = 2p − 1 = 0,6")
+```
+
+## Задание 4. Унитарная свобода
+
+Перемешайте операторы Крауса случайной унитарной матрицей и убедитесь, что матрица Чоя не изменилась. Найдите минимальное число операторов Крауса (ранг Чоя) для каждого канала.
+
+```{python}
+def mix_kraus(K, U):
+    """L_i = Σ_j U_ij K_j; если U больше len(K), набор K дополняется нулевыми операторами."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# kraus_rank[имя] — минимальное число операторов Крауса для Δ_0,3, D_0,2, A_0,4, A_{0,4; 0,8}
+test_channels = {"Δ_0,3": K_depol(0.3), "D_0,2": K_deph(0.2), "A_0,4": K_ad(0.4), "A_{0,4; 0,8}": K_gad(0.4, 0.8)}
+# ВАШ КОД
+raise NotImplementedError
+print(kraus_rank)
+```
+
+```{python}
+max_dev = 0.0
+for name, K in test_channels.items():
+    for m in (len(K), len(K) + 2):
+        L = mix_kraus(K, random_unitary(m))
+        assert len(L) == m
+        max_dev = max(max_dev, np.abs(kraus_to_choi(L) - kraus_to_choi(K)).max())
+L_bad = mix_kraus(K_ad(0.4), np.array([[1, 1], [0, 1]]))                     # не унитарная матрица
+assert not np.allclose(kraus_to_choi(L_bad), kraus_to_choi(K_ad(0.4)))
+assert max_dev < 1e-12
+assert kraus_rank == {"Δ_0,3": 4, "D_0,2": 2, "A_0,4": 2, "A_{0,4; 0,8}": 4}, kraus_rank
+p_ = 0.3
+P0, P1 = np.diag([1, 0]).astype(complex), np.diag([0, 1]).astype(complex)
+assert np.allclose(kraus_to_choi(K_deph(p_)), kraus_to_choi([sqrt(1 - 2 * p_) * I2, sqrt(2 * p_) * P0, sqrt(2 * p_) * P1]))
+print(f"✓ задание 4: перемешивание унитарной матрицей (в том числе с дополнением нулями) меняет J не более чем на {max_dev:.0e}; "
+      f"ранги Чоя: {kraus_rank}")
+```
+
+## Задание 5. Паули-твирлинг
+
+Усредните канал амплитудного затухания по сопряжению паули-операторами.
+
+- Найдите вероятности $(p_I, p_X, p_Y, p_Z)$ аналитически и численно.
+- Покажите, что верность процесса при твирлинге не меняется.
+- То же для когерентной ошибки $R_x(\varepsilon)$: во что она превращается?
+
+Твирлинг: $\mathcal T(\mathcal E)(\rho) = \frac14\sum_PP\,\mathcal E(P\rho P)\,P$ (II.2, (2.1)); верность процесса $F_{\text{pro}} = \frac1{d^2}\sum_j\lvert\operatorname{Tr}K_j\rvert^2 = \frac1d\langle\Phi_d\rvert J\lvert\Phi_d\rangle$ (II.1, (7.1)). Численно вероятности ищите из матрицы Чоя твирлированного канала (по определению, через `choi_of_map`), аналитически — формулой для $\mathcal A_\gamma$ через $M$ (II.1, (5.2)).
+
+```{python}
+def pauli_twirl_choi(K):
+    """Матрица Чоя канала T(E) — по определению (усреднение по 4 сопряжениям)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def pauli_channel_probs(J):
+    """(p_I, p_X, p_Y, p_Z) канала Паули по его матрице Чоя: p_P = ⟨Φ_P|J|Φ_P⟩/2, |Φ_P⟩ = (I ⊗ P)|Φ+⟩."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def F_pro(K):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def ad_twirl_analytic(g):
+    """Аналитические (p_I, p_X, p_Y, p_Z) для твирлинга A_γ."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def Rx(eps):
+    return expm(-0.5j * eps * X)
+
+
+gammas = [0.1, 0.3, 0.7]
+# p_num[γ] — численные вероятности для A_γ; p_rx[ε] — для R_x(ε), ε ∈ eps_list
+eps_list = [0.2, 0.05, 0.01]
+# ВАШ КОД
+raise NotImplementedError
+for g in gammas:
+    print(f"A_{g}: численно {np.round(p_num[g], 6)}, аналитически {np.round(ad_twirl_analytic(g), 6)}, F_pro = {F_pro(K_ad(g)):.6f}")
+for e in eps_list:
+    print(f"R_x({e}): {np.round(p_rx[e], 7)}, 1 − F_pro = {1 - F_pro([Rx(e)]):.3e}")
+```
+
+```{python}
+def pauli_choi(pp):
+    return kraus_to_choi([sqrt(max(q, 0)) * P for q, P in zip(pp, PAULIS)])
+
+
+for g in gammas:
+    Jt = pauli_twirl_choi(K_ad(g))
+    assert is_cp(Jt) and is_tp(Jt, 2, 2)
+    assert np.allclose(Jt, pauli_choi(p_num[g])), "твирлированный канал должен быть каналом Паули"
+    assert np.allclose(p_num[g], ad_twirl_analytic(g)) and abs(p_num[g].sum() - 1) < 1e-12
+    assert abs(p_num[g][0] - F_pro(K_ad(g))) < 1e-12, "p_I = F_pro"
+    M, c = affine(choi_to_kraus(Jt, 2, 2))
+    assert np.allclose(M, np.diag(np.diag(affine(K_ad(g))[0]))) and np.allclose(c, 0)
+assert np.isclose(F_pro(K_ad(0.1)), 0.949342, atol=1e-6)
+for e in eps_list:
+    assert np.allclose(p_rx[e], [cos(e / 2) ** 2, sin(e / 2) ** 2, 0, 0]) and abs(F_pro([Rx(e)]) - cos(e / 2) ** 2) < 1e-12
+pv = rng.dirichlet(np.ones(4))
+assert np.allclose(pauli_twirl_choi([sqrt(q) * P for q, P in zip(pv, PAULIS)]), pauli_choi(pv))   # неподвижная точка
+print(f"✓ задание 5: твирлинг A_γ — канал Паули (p_I, p_X, p_Y, p_Z) = ({p_num[0.1][0]:.6f}, {p_num[0.1][1]:.4f}, "
+      f"{p_num[0.1][2]:.4f}, {p_num[0.1][3]:.6f}) при γ = 0,1, совпадает с формулой; p_I = F_pro; R_x(ε) → p_X = sin²(ε/2)")
+```
+
+## Задание 6. Дополнительный канал
+
+Постройте дополнительный канал к амплитудному затуханию с параметром $\gamma$ и покажите, что это амплитудное затухание с параметром $1 - \gamma$.
+
+$\Phi^c(\rho) = \operatorname{Tr}_B(V\rho V^\dagger)$ — то, что остаётся у окружения (II.1, (4.4)). Сравните $\mathcal A_\gamma^c(\rho)$ с $\mathcal A_{1-\gamma}(\rho)$ на случайных состояниях при нескольких $\gamma$.
+
+```{python}
+def complementary(K, rho):
+    """Φ^c(ρ) = Tr_B(V ρ V†), V = Σ_j K_j ⊗ |j⟩_E; результат — матрица r × r на окружении."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# dev_c[γ] — максимальное отклонение ‖A_γ^c(ρ) − A_{1−γ}(ρ)‖ по 20 случайным ρ
+gammas6 = [0.0, 0.1, 0.4, 0.75, 1.0]
+# ВАШ КОД
+raise NotImplementedError
+print({g: f"{d:.1e}" for g, d in dev_c.items()})
+```
+
+```{python}
+assert set(dev_c) == set(gammas6) and max(dev_c.values()) < 1e-12
+for _ in range(10):
+    r = random_state(2)
+    g = rng.uniform()
+    c = complementary(K_ad(g), r)
+    assert c.shape == (2, 2) and abs(np.trace(c) - 1) < 1e-12
+    assert np.allclose(c, [[np.trace(Ka @ r @ dag(Kb)) for Kb in K_ad(g)] for Ka in K_ad(g)])    # (4.4)
+H = (X + Z) / sqrt(2)
+r1, r2 = random_state(2), random_state(2)
+assert np.allclose(complementary([H], r1), complementary([H], r2))          # унитарный канал: Φ^c постоянен
+c1, c2 = complementary(K_depol(1.0), r1), complementary(K_depol(1.0), r2)
+assert abs(tnorm(c1 - c2) - tnorm(r1 - r2)) < 1e-10                         # Δ_1: всё ушло в окружение
+print("✓ задание 6: A_γ^c = A_{1−γ} при γ = 0; 0,1; 0,4; 0,75; 1; у унитарного канала Φ^c постоянен, "
+      "у Δ_1 окружение сохраняет расстояние следа")
+```
+
+## Дополнительное задание (*)
+
+Ромбовидная норма через SDP Уотруса (cvxpy) для: (а) канала Паули против тождественного — сравните с $2(1 - p_I)$; (б) когерентной ошибки $R_x(\varepsilon)$ против тождественного. Сравните масштабирование по $\varepsilon$ с инфиделити процесса: когерентные ошибки «хуже», чем показывает верность.
+
+SDP Уотруса (в соглашении курса, вход — первый множитель): $\frac12\|\Phi - \Psi\|_\diamond = \max\operatorname{Re}\operatorname{Tr}\bigl[(J_\Phi - J_\Psi)W\bigr]$ при $0\preceq W\preceq\sigma\otimes I_B$, $\sigma\succeq0$, $\operatorname{Tr}\sigma = 1$. Сверка — с `qiskit.quantum_info.diamond_norm` (она тоже использует cvxpy).
+
+```{python}
+import cvxpy as cp
+from qiskit.quantum_info import diamond_norm
+
+
+def diamond_sdp(J_delta, d_in, d_out):
+    """‖Φ − Ψ‖_◇ по разности матриц Чоя (SDP Уотруса)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+J_id = kraus_to_choi([I2])
+# (а) d_pauli[i] — ромбовидное расстояние для случайного канала Паули pauli_list[i]
+pauli_list = [np.r_[1 - s, s * rng.dirichlet(np.ones(3))] for s in (0.01, 0.1, 0.3, 0.8)]   # p_I = 1 − s
+# (б) d_rx[i], infid_rx[i] — ромбовидное расстояние R_x(ε) до id и 1 − F_pro при ε = eps_dn[i];
+#     d_rx_tw[i] — то же после паули-твирлинга
+eps_dn = np.logspace(-3, -0.5, 6)
+# ВАШ КОД
+raise NotImplementedError
+
+sl = lambda y: np.polyfit(np.log(eps_dn), np.log(y), 1)[0]
+fig, ax = plt.subplots(figsize=(6, 3.9))
+ax.loglog(eps_dn, d_rx, "o-", label=f"$\\|R_x(\\varepsilon) - \\mathrm{{id}}\\|_\\diamond$: наклон {sl(d_rx):.2f}")
+ax.loglog(eps_dn, d_rx_tw, "s--", label=f"после твирлинга: наклон {sl(d_rx_tw):.2f}")
+ax.loglog(eps_dn, infid_rx, "^:", label=f"$1 - F_{{\\mathrm{{pro}}}}$: наклон {sl(infid_rx):.2f}")
+ax.set_xlabel("угол ошибки $\\varepsilon$")
+ax.set_ylabel("расстояние")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for pp, d in zip(pauli_list, d_pauli):
+    print(f"Паули p = {np.round(pp, 3)}: ‖·‖_◇ = {d:.6f}, 2(1 − p_I) = {2 * (1 - pp[0]):.6f}")
+```
+
+```{python}
+assert np.allclose(d_pauli, [2 * (1 - pp[0]) for pp in pauli_list], atol=1e-5)
+assert np.allclose(d_rx, 2 * np.sin(eps_dn / 2), rtol=1e-4, atol=1e-7), "ромбовидное расстояние R_x до id: 2 sin(ε/2)"
+assert np.allclose(d_rx_tw, 2 * infid_rx, rtol=1e-3, atol=1e-8)
+assert abs(sl(d_rx) - 1) < 0.05 and abs(sl(infid_rx) - 2) < 0.05
+e = 0.3
+q = diamond_norm(Choi(kraus_to_choi([Rx(e)]) - J_id))
+assert abs(diamond_sdp(kraus_to_choi([Rx(e)]) - J_id, 2, 2) - q) < 1e-5
+print(f"✓ дополнительное задание: Паули — ‖·‖_◇ = 2(1 − p_I) на 4 каналах; R_x: ‖·‖_◇ ∝ ε^{sl(d_rx):.2f}, 1 − F_pro ∝ ε^{sl(infid_rx):.2f}; "
+      f"при ε = 10⁻³ ромбовидная норма в {d_rx[0] / (2 * infid_rx[0]):.0f} раз больше, чем у стохастической ошибки с той же верностью; "
+      f"совпадает с qiskit diamond_norm")
+```
+
+## Контрольные вопросы
+
+1. Почему физичный канал должен быть именно вполне положительным?
+2. Сколько операторов Крауса максимум нужно для канала на кубите?
+3. Зачем в QEC и error mitigation сводят шум к каналу Паули? Что при этом теряется?
+4. Почему для когерентных ошибок ромбовидная норма и инфиделити масштабируются по-разному?
