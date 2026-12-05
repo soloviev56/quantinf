@@ -1,0 +1,705 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР08_Гамильтонианы_и_VQE/решение.qmd, затем `labs.py build`.
+title: "ЛР8. Моделирование гамильтонианов и вариационные алгоритмы"
+jupyter: python3
+---
+
+**Лекции:** [I.15](../../Лекции/Часть_I/I.15_Моделирование_гамильтонианов/лекция.qmd)–[I.16](../../Лекции/Часть_I/I.16_Вариационные_алгоритмы/лекция.qmd). **Стек:** NumPy, SciPy (разреженные матрицы); Qiskit (`PauliEvolutionGate`, `LieTrotter`, `SuzukiTrotter`); PennyLane (VQE, `qml.qchem`).
+
+**Цель:** количественно исследовать ошибку Троттера; реализовать VQE с вычислением градиента по правилу сдвига параметров; увидеть barren plateau.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Гамильтониан TFIM и формулы Троттера после проверки перенесите в `qlib/simulation.py`, правило сдвига параметров и оптимизаторы — в `qlib/variational.py`, а проверки — в `tests/` (см. общие положения практикума).
+
+**Соглашения.** В заданиях 1–2 и 6–7 (свой код на NumPy) кубит 1 — старший бит индекса базисного вектора, как в `np.kron` (функции `bits_of`, `op_on` в подготовке). В Qiskit (задание 3) порядок обратный, но у открытой цепочки он не важен: гамильтониан TFIM и начальное состояние $\lvert0\dots0\rangle$ симметричны относительно отражения цепочки, поэтому $\langle Z_1\rangle = \langle Z_n\rangle$. Задания 1–3 — это задачи 3.4, 3.5 и 5.1 лекции I.15, задания 4–7 и дополнительное — §1–3 лекции I.16: числа в лекциях можно использовать для самопроверки.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите оценку ошибки формулы Троттера первого порядка через коммутатор;
+- выведите правило сдвига параметров для гейта $e^{-i\theta P/2}$, где $P$ — оператор Паули.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import warnings
+from functools import reduce
+from itertools import combinations
+from math import pi, sqrt
+
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+from scipy.optimize import minimize
+import matplotlib.pyplot as plt
+
+import pennylane as qml
+from pennylane import numpy as pnp
+from qiskit import QuantumCircuit, transpile
+from qiskit.circuit.library import PauliEvolutionGate
+from qiskit.quantum_info import Operator, SparsePauliOp, Statevector
+from qiskit.synthesis import LieTrotter, SuzukiTrotter
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+rng = np.random.default_rng(2026)
+ANG = 1 / 0.529177210903                     # бор в ангстреме
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+H1 = (X + Z) / np.sqrt(2)                    # гейт Адамара
+
+
+def new_seed():
+    """Свежее зерно для симуляторов из общего генератора rng: запуски воспроизводимы и независимы."""
+    return int(rng.integers(2 ** 31))
+
+
+def op_on(n, j, o):
+    """Плотная матрица оператора o на кубите j (с нуля, j = 0 — старший бит) из n."""
+    return reduce(np.kron, [o if k == j else I2 for k in range(n)])
+
+
+def bits_of(n):
+    """Таблица битов: строка — базисное состояние, столбец — кубит (столбец 0 — старший бит)."""
+    return (np.arange(2 ** n)[:, None] >> (n - 1 - np.arange(n))) & 1
+
+
+def opnorm(A):
+    """Операторная (спектральная) норма."""
+    return np.linalg.norm(A, 2)
+
+
+def comm(A, B):
+    return A @ B - B @ A
+```
+
+# Часть А. Моделирование гамильтонианов
+
+## Задание 1. TFIM
+
+$H = -J\sum_iZ_iZ_{i+1} - h\sum_iX_i$, $n = 8$, открытая цепочка. Точная диагонализация (разреженная), энергия основного состояния при $h/J = 0{,}5;\ 1;\ 2$.
+
+Матрицу соберите сразу в разреженном виде (`scipy.sparse`), не через плотные `np.kron`: при $n = 20$ плотная матрица заняла бы 16 ТБ, разреженная — около 300 МБ.
+
+```{python}
+def tfim_sparse(n, J, h):
+    """H = −J Σ Z_i Z_{i+1} − h Σ X_i (открытая цепочка, n − 1 связей) как scipy.sparse.csr_matrix 2^n × 2^n."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def ground_energy(Hs):
+    """Наименьшее собственное значение разреженной эрмитовой матрицы (метод Ланцоша, scipy.sparse.linalg.eigsh)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+E0 = {hJ: ground_energy(tfim_sparse(8, 1.0, hJ)) for hJ in (0.5, 1.0, 2.0)}
+for hJ, e in E0.items():
+    print(f"h/J = {hJ}: E_0/J = {e:.6f}")
+```
+
+```{python}
+for n_, J_, h_ in ((3, 1.0, 0.7), (4, -0.4, 1.3), (5, 0.9, 0.0)):
+    Hd = sum(-J_ * op_on(n_, i, Z) @ op_on(n_, i + 1, Z) for i in range(n_ - 1)) + sum(-h_ * op_on(n_, i, X) for i in range(n_))
+    Hs_ = tfim_sparse(n_, J_, h_)
+    assert sp.issparse(Hs_), "нужна разреженная матрица scipy.sparse"
+    assert np.allclose(Hs_.toarray(), Hd), f"матрица TFIM неверна при n = {n_}, J = {J_}, h = {h_}"
+H8 = tfim_sparse(8, 1.0, 1.0)
+assert sp.issparse(H8) and H8.nnz <= 9 * 2 ** 8
+ref = {0.5: -7.640593, 1.0: -9.837951, 2.0: -16.885141}     # I.15, §5.1
+for hJ in ref:
+    assert abs(E0[hJ] - ref[hJ]) < 1e-5, (hJ, E0[hJ])
+print(f"✓ задание 1: матрица совпадает с плотной на n = 3…5; n = 8: {H8.nnz} ненулевых элементов из {4 ** 8}; "
+      f"E_0/J = {E0[0.5]:.6f}, {E0[1.0]:.6f}, {E0[2.0]:.6f}")
+```
+
+## Задание 2. Ошибка Троттера
+
+$\|U_{\text{exact}}(t) - U_{\text{Trotter}}(t, r)\|$ от числа шагов $r$ для формул 1-го и 2-го порядка, $t = 1$ и $5$.
+
+- *Контроль:* наклоны $-1$ и $-2$ в log-log масштабе.
+- Сравните с коммутаторной оценкой.
+- Найдите число CNOT для $\varepsilon = 10^{-3}$.
+
+TFIM при $n = 8$, $J = h = 1$; $A = -J\sum Z_iZ_{i+1}$, $B = -h\sum X_i$ — две группы коммутирующих слагаемых, каждая экспоненцируется точно. Формулы: $S_1(\tau) = e^{-iA\tau}e^{-iB\tau}$ и $S_2(\tau) = e^{-iB\tau/2}e^{-iA\tau}e^{-iB\tau/2}$ (по краям — дешёвая группа $B$: однокубитные $R_x$, лекция I.15, §3.2), норма — операторная. Коммутаторные оценки: (3.2) $\frac{t^2}{2r}\|[A,B]\|$ для $S_1$ и (3.4) $\frac{t^3}{r^2}\bigl(\frac{1}{12}\|[B,[B,A]]\| + \frac{1}{24}\|[A,[A,B]]\|\bigr)$ для $S_2$.
+
+Число CNOT на шаг определите по схеме Qiskit: одна `PauliEvolutionGate` с синтезом `LieTrotter()` (для $S_1$) или `SuzukiTrotter(order=2)` (для $S_2$), транспилированная в базис `["cx", "rz", "rx", "h"]`. Гамильтониан передайте **списком из двух групп** `[B_op, A_op]` (`SparsePauliOp` каждая): тогда формула Сузуки делит на полушаги группы, а не отдельные слагаемые. Если передать один `SparsePauliOp`, `SuzukiTrotter` разобьёт пополам каждую паули-строку, и блоков $e^{-i\theta ZZ/2}$ на шаге станет 13 вместо 7 (оператор тот же, так как слагаемые $A$ коммутируют, а CNOT почти вдвое больше). При повторении шагов $S_2$ соседние полушаги $e^{-iB\tau/2}$ сливаются, так что стоимость $r$ шагов — $r\times$(CNOT на шаг) для обеих формул.
+
+```{python}
+n = 8
+J, h = 1.0, 1.0
+zz_diag = -J * np.sum((1 - 2 * bits_of(n))[:, :-1] * (1 - 2 * bits_of(n))[:, 1:], axis=1).astype(float)   # A диагональна
+Bm = sum(-h * op_on(n, i, X) for i in range(n))                                                          # B, плотная 256×256
+
+
+def U_exact(t):
+    """e^{−iHt} для TFIM (n = 8, J = h = 1), плотная матрица."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def trotter_step(tau, order):
+    """Один шаг S_1(τ) (order = 1) или S_2(τ) (order = 2), плотная матрица."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def trotter_error(t, r, order):
+    """‖U(t) − S(t/r)^r‖ в операторной норме."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# ВАШ КОД
+raise NotImplementedError
+
+rs = np.array([4, 8, 16, 32, 64, 128, 256])
+# err[(k, t)] — массив ошибок формулы порядка k ∈ {1, 2} при t ∈ {1, 5} для r из rs;
+# bound[(k, t)] — коммутаторная оценка (3.2) или (3.4) для тех же r
+# ВАШ КОД
+raise NotImplementedError
+
+slope = {key: np.polyfit(np.log(rs[-4:]), np.log(e[-4:]), 1)[0] for key, e in err.items()}
+fig, ax = plt.subplots(figsize=(6.4, 4))
+for (k, t), mk in zip(sorted(err), "o^sD"):
+    line, = ax.loglog(rs, err[(k, t)], mk + ("-" if t == 1 else "--"), mfc="none" if t == 5 else None,
+                      label=f"$S_{k}$, $t = {t}$: наклон {slope[(k, t)]:.2f}")
+    ax.loglog(rs, bound[(k, t)], ":", color=line.get_color(), lw=1)
+ax.axhline(1e-3, color="0.6", lw=0.8)
+ax.set_ylim(1e-5, 30)
+ax.set_xlabel("число шагов $r$")
+ax.set_ylabel(r"$\|U(t) - S(t/r)^r\|$")
+ax.set_title("точки — ошибка, пунктир — коммутаторная оценка", fontsize=10)
+ax.legend(fontsize=8, loc="lower left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# cnot_step[k] — число CNOT в одном шаге формулы порядка k (по транспилированной схеме Qiskit);
+# r_min[(k, t)] — наименьшее r с ошибкой ≤ 1e-3, cnot[(k, t)] = r_min · cnot_step[k]
+eps = 1e-3
+B_op = SparsePauliOp.from_sparse_list([("X", [i], -h) for i in range(n)], n)
+A_op = SparsePauliOp.from_sparse_list([("ZZ", [i, i + 1], -J) for i in range(n - 1)], n)
+# ВАШ КОД
+raise NotImplementedError
+r_bound = {t: int(np.ceil(t ** 2 * opnorm(comm(np.diag(zz_diag), Bm)) / (2 * eps))) for t in (1, 5)}
+for (k, t), r in sorted(r_min.items()):
+    print(f"S{k}, t = {t}: r = {r:6d}, CNOT = {cnot[(k, t)]:7d}" + (f"   (оценка (3.3): r = {r_bound[t]})" if k == 1 else ""))
+```
+
+```{python}
+for key, e in err.items():
+    assert e.shape == rs.shape and np.all(e <= bound[key] * (1 + 1e-9)), f"ошибка {key} превышает коммутаторную оценку"
+for (k, t), s in slope.items():
+    assert abs(s + k) < 0.12, f"наклон S{k} при t = {t}: {s:.2f}, ожидается −{k}"
+assert np.allclose(trotter_step(0.3, 1).conj().T @ trotter_step(0.3, 1), np.eye(256)), "шаг Троттера не унитарен"
+assert np.allclose(trotter_step(0.3, 2) @ trotter_step(-0.3, 2), np.eye(256)), "S_2(τ)S_2(−τ) должно быть I"
+assert abs(err[(1, 1)][-1] / 0.0112 - 1) < 0.05 and abs(err[(2, 1)][-1] / 3.7e-5 - 1) < 0.05, \
+    "ошибка при t = 1, r = 256 не совпадает с лекцией I.15, §3.4 (проверьте порядок групп в S_2: B по краям)"
+assert cnot_step == {1: 14, 2: 14}, cnot_step
+for (k, t), r in r_min.items():
+    assert trotter_error(t, r, k) <= eps < trotter_error(t, r - 1, k), f"r_min{(k, t)} = {r} не минимальное"
+    assert cnot[(k, t)] == r * cnot_step[k]
+print(f"✓ задание 2: наклоны " + ", ".join(f"S{k}(t={t}) {s:.2f}" for (k, t), s in sorted(slope.items()))
+      + f"; ошибка ниже оценки (факт/оценка при t = 1, r = 256: {err[(1, 1)][-1] / bound[(1, 1)][-1]:.2f} и "
+      f"{err[(2, 1)][-1] / bound[(2, 1)][-1]:.2f}); CNOT на шаг {cnot_step[1]}; "
+      f"для ε = 10⁻³: S1 — {cnot[(1, 1)]} и {cnot[(1, 5)]}, S2 — {cnot[(2, 1)]} и {cnot[(2, 5)]} CNOT")
+```
+
+## Задание 3. Динамика после квенча
+
+$\langle Z_1\rangle(t)$ из $\lvert0\dots0\rangle$ при $h/J = 1$: схема Qiskit против точного решения. Ошибка как функция времени при фиксированном шаге.
+
+Шаг — схема с `PauliEvolutionGate([B_op, A_op], τ, synthesis=SuzukiTrotter(order=2))`: группа $B = -h\sum X_i$ стоит в списке первой, поэтому Qiskit ставит её по краям, как $S_2$ в задании 2. Шаги $\tau = 0{,}25$ и $0{,}1$, время до $t = 5$.
+
+**Внимание:** `Statevector` и `Operator` для схемы с `PauliEvolutionGate` вычисляют **точную** экспоненту $e^{-iH\tau}$, не глядя на синтез. Чтобы получить именно формулу Троттера, разложите гейт: `qc.decompose()` (или транспилируйте схему).
+
+```{python}
+Z1_op = SparsePauliOp.from_sparse_list([("Z", [0], 1.0)], n)
+ts = np.round(np.arange(0, 5.0001, 0.05), 10)
+
+
+def trotter_circuit_step(tau):
+    """Схема одного шага S_2(τ) из гейтов Qiskit (PauliEvolutionGate с SuzukiTrotter(order=2), разложенная)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# z_exact[j] — точное ⟨Z_1⟩ в момент ts[j];
+# t_trot[tau], z_trot[tau] — моменты j·τ (j = 0, 1, …, 5/τ) и ⟨Z_1⟩ по схеме Qiskit с шагом τ
+# ВАШ КОД
+raise NotImplementedError
+
+err_q = {tau: np.abs(z_trot[tau] - np.interp(t_trot[tau], ts, z_exact)) for tau in z_trot}
+fig, (ax, az) = plt.subplots(2, 1, figsize=(6.4, 4.8), sharex=True)
+ax.plot(ts, z_exact, color="k", lw=1, label="точно")
+ax.plot(t_trot[0.25], z_trot[0.25], "o", ms=4, label=r"схема Qiskit, $\tau = 0{,}25$")
+ax.set_ylabel(r"$\langle Z_1\rangle$")
+ax.legend(fontsize=9)
+for tau, mk in ((0.25, "o"), (0.1, "s")):
+    az.semilogy(t_trot[tau][1:], err_q[tau][1:], mk + "-", ms=3, lw=0.8, label=rf"$\tau = {tau:g}$".replace(".", "{,}"))
+az.set_xlabel("время $t$")
+az.set_ylabel(r"ошибка $\langle Z_1\rangle$")
+az.legend(fontsize=9, loc="lower right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+ref = [1.000, -0.033, 0.059, -0.037, 0.011, 0.007]          # I.15, §3.5
+assert len(z_exact) == len(ts) and all(abs(z_exact[20 * k] - ref[k]) < 1.5e-3 for k in range(6)), z_exact[::20].round(3)
+assert np.allclose(Operator(trotter_circuit_step(0.25)).data, trotter_step(0.25, 2)), \
+    "шаг схемы не совпадает с S_2(τ) задания 2 (Statevector/Operator от неразложенной PauliEvolutionGate — точная экспонента)"
+assert err_q[0.25].max() > 1e-3, "ошибки нет: похоже, вычислена точная экспонента, а не формула Троттера"
+assert len(t_trot[0.1]) == 51 and abs(t_trot[0.1][-1] - 5) < 1e-9
+assert 0.01 < err_q[0.25].max() < 0.06, err_q[0.25].max()
+r_tau = np.median(err_q[0.25][2:] / np.interp(t_trot[0.25][2:], t_trot[0.1], err_q[0.1]))
+assert 3.5 < r_tau < 10, r_tau
+print(f"✓ задание 3: ⟨Z_1⟩(t = 0…5) = {' '.join(f'{z_exact[20 * k]:.3f}' for k in range(6))}; "
+      f"макс. ошибка схемы при τ = 0,25: {err_q[0.25].max():.1e}, при τ = 0,1: {err_q[0.1].max():.1e}; "
+      f"медианное отношение {r_tau:.1f} (τ² даёт 6,25)")
+```
+
+# Часть Б. Вариационные алгоритмы
+
+## Задание 4. VQE для H₂
+
+STO-3G, гамильтониан через `qml.qchem`; при желании — с редукцией по симметриям до 2 кубитов.
+
+- Кривая диссоциации при 10 межъядерных расстояниях 0,3–2,5 Å.
+- Сравнение с точной диагонализацией (FCI) в том же базисе.
+- *Критерий:* химическая точность 1,6 мХа.
+
+`qml.qchem.molecular_hamiltonian(symbols, coordinates)` принимает координаты **в борах** и возвращает 4-кубитный гамильтониан (Жордан–Вигнер, 15 паули-строк). Хартри-фоковское состояние — `qml.qchem.hf_state(2, 4)` $= \lvert1100\rangle$. Анзац — на ваш выбор; минимальный химический — один гейт двойного возбуждения `qml.DoubleExcitation(θ, wires=[0, 1, 2, 3])` (UCC для H₂, лекция I.16, (1.1)).
+
+Редукция по симметриям (необязательно): `qml.symmetry_generators`, `qml.paulix_ops`, `qml.qchem.optimal_sector`, `qml.taper`. Если не делаете, оставьте `H_tapered = None`.
+
+```{python}
+R_list = np.linspace(0.3, 2.5, 10)
+hf = qml.qchem.hf_state(2, 4)
+dev4 = qml.device("default.qubit", wires=4)
+
+
+def h2_hamiltonian(R):
+    """Кубитный гамильтониан H₂ (STO-3G, 4 кубита) при межъядерном расстоянии R в ангстремах."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def vqe_h2(Hq):
+    """VQE: (наименьшая найденная энергия, оптимальные параметры)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# E_vqe, E_fci, E_hf — массивы энергий (Ха) для R из R_list; FCI — наименьшее собственное значение матрицы
+# гамильтониана; E_hf = ⟨HF|H|HF⟩
+# ВАШ КОД
+raise NotImplementedError
+
+fig, (ax, ad) = plt.subplots(1, 2, figsize=(9.5, 3.6))
+ax.plot(R_list, E_fci, "-", color="k", lw=1, label="FCI")
+ax.plot(R_list, E_vqe, "o", mfc="none", label="VQE")
+ax.plot(R_list, E_hf, "s--", ms=4, label="Хартри–Фок")
+ax.set_xlabel("$R$, Å")
+ax.set_ylabel("энергия, Ха")
+ax.legend()
+ad.semilogy(R_list, np.maximum(E_vqe - E_fci, 1e-16) * 1e3, "o-", label="VQE − FCI")
+ad.semilogy(R_list, (E_hf - E_fci) * 1e3, "s--", label="HF − FCI")
+ad.axhline(1.6, color="r", lw=0.8, label="химическая точность 1,6 мХа")
+ad.set_xlabel("$R$, Å")
+ad.set_ylabel("ошибка, мХа")
+ad.legend(fontsize=8, loc="center right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# по желанию: H_tapered — гамильтониан после редукции по симметриям (или None)
+# ВАШ КОД
+raise NotImplementedError
+if H_tapered is not None:
+    print(f"после редукции: {len(H_tapered.wires)} кубит(а), E_min = {np.linalg.eigvalsh(qml.matrix(H_tapered))[0]:.6f} Ха")
+```
+
+```{python}
+fci_ref = [-0.6018, -1.0892, -1.1351, -1.0940, -1.0398, -0.9947, -0.9648, -0.9481, -0.9399, -0.9361]   # I.16, §1.2
+assert len(E_vqe) == len(E_fci) == len(E_hf) == 10
+assert np.allclose(E_fci, fci_ref, atol=2e-4), "FCI не совпадает с лекцией I.16 (координаты — в борах?)"
+assert np.all(E_vqe >= E_fci - 1e-8), "энергия VQE ниже FCI — нарушен вариационный принцип: ошибка в анзаце или в FCI"
+assert np.all(E_vqe - E_fci < 1.6e-3), f"химическая точность не достигнута: {(E_vqe - E_fci).max() * 1e3:.2f} мХа"
+assert np.all(E_hf - E_fci > 1.6e-3)
+if H_tapered is not None:
+    Hq_eq = h2_hamiltonian(0.7414)
+    e_full = np.linalg.eigvalsh(qml.matrix(Hq_eq, wire_order=range(4)))[0]
+    assert len(H_tapered.wires) <= 2 and abs(np.linalg.eigvalsh(qml.matrix(H_tapered))[0] - e_full) < 1e-8
+print(f"✓ задание 4: max(E_VQE − E_FCI) = {(E_vqe - E_fci).max() * 1e3:.1e} мХа < 1,6 мХа во всех 10 точках; "
+      f"E_HF − E_FCI от {(E_hf - E_fci).min() * 1e3:.1f} до {(E_hf - E_fci).max() * 1e3:.1f} мХа"
+      + ("" if H_tapered is None else f"; редукция до {len(H_tapered.wires)} кубит(а) сохраняет E_0"))
+```
+
+## Задание 5. Правило сдвига параметров
+
+Собственная реализация; сравнение с конечными разностями и с автоматическим дифференцированием PennyLane — точно (аналитически) и с конечным числом запусков. Как дисперсия градиента зависит от числа запусков?
+
+Схема — аппаратно-эффективный анзац на 3 кубитах (функция `ansatz5` ниже, 18 параметров); наблюдаемая — $O = 0{,}5Z_0Z_1 - 0{,}8X_2 + 0{,}3Y_0$ для точного сравнения и $Z_0$ для статистики. С конечным числом запусков: оценка производной по правилу сдвига, где каждое плечо (1.2) лекции I.16 оценивается по $N$ запускам, сравнивается с формулой (1.4) лекции I.16 и с конечной разностью по тем же $N$ запускам на плечо. В PennyLane конечное число запусков задаётся так: `qml.set_shots(qnode, shots=N)`; вектор запусков `shots=[N] * reps` за один вызов возвращает `reps` независимых оценок.
+
+```{python}
+n5, L5 = 3, 2
+dev5 = qml.device("default.qubit", wires=n5, seed=new_seed())
+P5 = 2 * n5 * (L5 + 1)
+O5 = 0.5 * qml.Z(0) @ qml.Z(1) - 0.8 * qml.X(2) + 0.3 * qml.Y(0)
+
+
+def ansatz5(params):
+    """R_y R_z на каждом кубите + цепочка CNOT; L5 слоёв, в конце ещё слой поворотов."""
+    k = 0
+    for l in range(L5 + 1):
+        for q in range(n5):
+            qml.RY(params[k], wires=q)
+            qml.RZ(params[k + 1], wires=q)
+            k += 2
+        if l < L5:
+            for q in range(n5 - 1):
+                qml.CNOT(wires=[q, q + 1])
+
+
+@qml.qnode(dev5)
+def cost(params):
+    ansatz5(params)
+    return qml.expval(O5)
+
+
+@qml.qnode(dev5)
+def cost_z(params):
+    ansatz5(params)
+    return qml.expval(qml.Z(0))
+
+
+def param_shift_grad(f, params):
+    """Градиент f по правилу сдвига (1.2): каждый параметр входит один раз через e^{−iθP/2}."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def fd_grad(f, params, step=1e-6):
+    """Центральные конечные разности с шагом step."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+p5 = rng.uniform(0, 2 * pi, P5)
+# g_ps, g_fd, g_ad — градиенты cost в точке p5: правило сдвига, конечные разности, автоматическое
+# дифференцирование PennyLane (qml.grad)
+# ВАШ КОД
+raise NotImplementedError
+print(f"max |сдвиг − autodiff| = {np.abs(g_ps - g_ad).max():.1e}, max |сдвиг − конечные разности| = {np.abs(g_ps - g_fd).max():.1e}")
+```
+
+```{python}
+f_test = lambda p: np.cos(p[0]) * np.sin(p[1]) + 0.3 * np.cos(p[2] - 0.4)        # синусоидальна по каждому параметру
+x_test = np.array([0.3, -1.1, 2.0])
+g_test = [-np.sin(0.3) * np.sin(-1.1), np.cos(0.3) * np.cos(-1.1), -0.3 * np.sin(1.6)]
+assert np.allclose(param_shift_grad(f_test, x_test), g_test, atol=1e-12)
+assert np.allclose(fd_grad(f_test, x_test), g_test, atol=1e-8)
+assert len(g_ps) == P5 and np.abs(g_ps - g_ad).max() < 1e-10 and np.abs(g_ps - g_fd).max() < 1e-6
+assert np.abs(g_ps).max() > 0.05
+print(f"✓ задание 5, точно: правило сдвига совпадает с автодифференцированием до {np.abs(g_ps - g_ad).max():.0e}, "
+      f"с конечными разностями — до {np.abs(g_ps - g_fd).max():.0e}")
+```
+
+```{python}
+k5 = 0                                    # дифференцируем по первому параметру
+shots_list = [100, 1000, 10000]
+reps = 2000
+# est_ps[N] — массив из reps оценок ∂⟨Z_0⟩/∂θ_k5 по правилу сдвига при N запусках на каждое плечо;
+# est_fd[(N, step)] — то же для центральной разности с шагом step ∈ {0.01, 0.1} (N запусков на плечо);
+# sigma_theory[N] — стандартное отклонение по формуле (1.4) лекции I.16
+steps = [0.01, 0.1]
+# ВАШ КОД
+raise NotImplementedError
+
+g_true = float(param_shift_grad(lambda p: float(cost_z(p)), p5)[k5])
+fig, ax = plt.subplots(figsize=(5.8, 3.8))
+ax.loglog(shots_list, [np.std(est_ps[N]) for N in shots_list], "o-", label="правило сдвига")
+ax.loglog(shots_list, [sigma_theory[N] for N in shots_list], "k:", label="формула (1.4)")
+for st, mk in zip(steps, "s^"):
+    ax.loglog(shots_list, [np.std(est_fd[(N, st)]) for N in shots_list], mk + "--", label=f"конечная разность, шаг {st:g}".replace(".", ","))
+ax.set_xlabel("запусков на плечо $N$")
+ax.set_ylabel("стандартное отклонение оценки")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for N in shots_list:
+    print(f"N = {N:5d}: сдвиг — среднее {est_ps[N].mean():+.4f} (точно {g_true:+.4f}), σ = {np.std(est_ps[N]):.4f} "
+          f"(по (1.4) {sigma_theory[N]:.4f}); конечная разность: σ = "
+          + ", ".join(f"{np.std(est_fd[(N, st)]):.3f} (шаг {st})" for st in steps))
+```
+
+```{python}
+for N in shots_list:
+    s = np.std(est_ps[N])
+    assert len(est_ps[N]) == reps
+    assert abs(est_ps[N].mean() - g_true) < 5 * s / sqrt(reps), "оценка по правилу сдвига смещена"
+    assert abs(s / sigma_theory[N] - 1) < 0.08, (N, s, sigma_theory[N])
+    assert np.std(est_fd[(N, 0.01)]) > 30 * s, "конечная разность с шагом 0,01 должна быть гораздо шумнее"
+slope5 = np.polyfit(np.log(shots_list), np.log([np.std(est_ps[N]) for N in shots_list]), 1)[0]
+assert abs(slope5 + 0.5) < 0.05, slope5
+print(f"✓ задание 5, с запусками: σ ∝ N^{slope5:.2f}, σ/σ_(1.4) = "
+      + ", ".join(f"{np.std(est_ps[N]) / sigma_theory[N]:.3f}" for N in shots_list)
+      + f"; конечная разность с шагом 0,01 шумнее в {np.std(est_fd[(1000, 0.01)]) / np.std(est_ps[1000]):.0f} раз")
+```
+
+## Задание 6. Бюджет измерений (повышенный балл)
+
+VQE для TFIM на 6 кубитах с hardware-efficient анзацем: ошибка энергии от суммарного числа запусков; сравнение оптимизаторов COBYLA, SPSA и Adam.
+
+TFIM при $n = 6$, $J = h = 1$, $E_0 = -7{,}296230$. Анзац (дан в подготовке к заданию): слои $R_y$ на каждом кубите и цепочка CZ, $L = 3$ (24 параметра; его предел выразительности — ошибка $0{,}062$, лекция I.16, §1.2). Энергия оценивается по выборкам: половина запусков — измерение в базисе $Z$ (даёт все $Z_iZ_{i+1}$), половина — в базисе $X$ (все $X_i$). Оптимизатор получает **только** оценки энергии через `budget.energy(params, shots)` (запуски считаются; после исчерпания бюджета — исключение `BudgetExhausted`) и после каждой итерации отмечает текущую точку: `budget.mark(params)`. Ошибка энергии в отмеченных точках вычисляется точно — для графика, оптимизатору она не видна. Бюджет $10^7$ запусков, по 1000 запусков на оценку, 3 случайных старта (параметры около нуля, $\mathcal N(0, 0{,}1^2)$).
+
+- COBYLA — `scipy.optimize.minimize(method="COBYLA")`; при шуме он рано сжимает доверительную область и останавливается — перезапускайте его из достигнутой точки, пока есть бюджет.
+- SPSA — реализуйте сами (два вызова на итерацию, случайное направление $\pm1$, коэффициенты $a_k = a/(k + 1 + A)^{0{,}602}$, $c_k = c/(k + 1)^{0{,}101}$).
+- Adam — с градиентом по правилу сдвига (у $R_y$ сдвиг $\pm\pi/2$, $2P$ оценок на итерацию).
+
+```{python}
+n6, L6 = 6, 3
+N6, P6 = 2 ** n6, n6 * (L6 + 1)
+s6 = 1 - 2 * bits_of(n6)                                       # значения Z_i (±1) для каждого базисного состояния
+zz_vals = -np.sum(s6[:, :-1] * s6[:, 1:], axis=1).astype(float)  # −Σ Z_i Z_{i+1} на исходах измерения в базисе Z
+x_vals = -np.sum(s6, axis=1).astype(float)                     # −Σ X_i на исходах измерения в базисе X
+W6 = reduce(np.kron, [H1.real] * n6)                           # H^{⊗6}: переход к измерению в базисе X
+H6 = np.diag(zz_vals) + W6 @ np.diag(x_vals) @ W6
+E0_6 = np.linalg.eigvalsh(H6)[0]
+cz6 = np.prod(1 - 2 * (bits_of(n6)[:, :-1] & bits_of(n6)[:, 1:]), axis=1).astype(float)
+
+
+def hea_state(params):
+    """Анзац: (R_y на всех кубитах, цепочка CZ) × L6, затем ещё слой R_y. Вещественный вектор длины 64."""
+    psi = np.zeros(N6)
+    psi[0] = 1
+    for l in range(L6 + 1):
+        for q in range(n6):
+            c, s = np.cos(params[l * n6 + q] / 2), np.sin(params[l * n6 + q] / 2)
+            v = psi.reshape(2 ** q, 2, -1)
+            a0, a1 = v[:, 0].copy(), v[:, 1].copy()
+            v[:, 0], v[:, 1] = c * a0 - s * a1, s * a0 + c * a1
+        if l < L6:
+            psi = cz6 * psi
+    return psi
+
+
+def energy_exact(params):
+    psi = hea_state(params)
+    return psi @ H6 @ psi
+
+
+def energy_estimate(params, shots, rng):
+    """Оценка ⟨H⟩ по shots запускам: shots//2 — в базисе Z, остальные — в базисе X (выборка из вероятностей исходов)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+class BudgetExhausted(Exception):
+    pass
+
+
+class Budget:
+    """Счётчик запусков. energy(params, shots) — оценка энергии (energy_estimate), mark(params) — текущая точка
+    оптимизатора; marks — список (запусков потрачено, параметры)."""
+
+    def __init__(self, total):
+        self.total, self.used, self.marks = total, 0, []
+
+    def energy(self, params, shots):
+        if self.used + shots > self.total:
+            raise BudgetExhausted
+        self.used += shots
+        return energy_estimate(params, shots, rng)
+
+    def mark(self, params):
+        self.marks.append((self.used, np.array(params, float)))
+```
+
+```{python}
+def run_cobyla(budget, x0, shots):
+    """COBYLA с перезапусками до исчерпания бюджета; mark — после каждой итерации."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def run_spsa(budget, x0, shots, a=0.15, c=0.2, A=20):
+    """SPSA: g_k = [E(x + c_k Δ) − E(x − c_k Δ)] / (2 c_k) · Δ, Δ_i = ±1; x ← x − a_k g_k."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def run_adam(budget, x0, shots, lr=0.05, b1=0.9, b2=0.999):
+    """Adam с градиентом по правилу сдвига (оценки энергии по shots запусков)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+total, shots6, starts = 10 ** 7, 1000, 3
+grid = np.unique(np.logspace(3.5, 7, 36).astype(int))
+curves = {}                                       # curves[имя][старт, j] — точная ошибка в точке после grid[j] запусков
+for name, run in (("COBYLA", run_cobyla), ("SPSA", run_spsa), ("Adam", run_adam)):
+    curves[name] = np.zeros((starts, len(grid)))
+    for s in range(starts):
+        b = Budget(total)
+        run(b, rng.normal(0, 0.1, P6), shots6)
+        used = np.array([u for u, _ in b.marks])
+        errs = np.array([energy_exact(p) - E0_6 for _, p in b.marks])
+        curves[name][s] = errs[np.searchsorted(used, grid, side="right") - 1]   # последняя отмеченная точка до grid[j]
+
+fig, ax = plt.subplots(figsize=(6.4, 4))
+for (name, cv), mk in zip(curves.items(), "o^s"):
+    ax.loglog(grid, np.median(cv, axis=0), mk + "-", ms=4, markevery=3, label=f"{name}: в конце {np.median(cv[:, -1]):.3f}")
+ax.axhline(0.062, color="0.5", ls=":", label="предел анзаца 0,062")
+ax.set_xlabel("суммарное число запусков")
+ax.set_ylabel("$E - E_0$ (медиана по 3 стартам)")
+ax.legend(fontsize=8, loc="lower left")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+p_t = rng.uniform(0, 2 * pi, P6)
+est = np.array([energy_estimate(p_t, 1000, rng) for _ in range(2000)])
+psi_t = hea_state(p_t)
+pz, px = psi_t ** 2, (W6 @ psi_t) ** 2
+sd_th = sqrt((pz @ zz_vals ** 2 - (pz @ zz_vals) ** 2) / 500 + (px @ x_vals ** 2 - (px @ x_vals) ** 2) / 500)
+assert abs(est.mean() - energy_exact(p_t)) < 5 * sd_th / sqrt(2000), "оценка энергии смещена"
+assert abs(np.std(est) / sd_th - 1) < 0.08, (np.std(est), sd_th)
+final = {name: np.median(cv[:, -1]) for name, cv in curves.items()}
+start = {name: np.median(cv[:, 0]) for name, cv in curves.items()}
+for name in curves:
+    assert np.all(curves[name] > 0.05), f"{name}: ошибка ниже предела анзаца — проверьте точную энергию"
+    assert final[name] < start[name] / 2, f"{name} почти не продвинулся: {start[name]:.2f} → {final[name]:.2f}"
+assert min(final.values()) < 0.3, final
+print(f"✓ задание 6: оценка энергии несмещённая, σ = {np.std(est):.3f} (теория {sd_th:.3f}); ошибка после 10⁷ запусков: "
+      + ", ".join(f"{k} {v:.3f}" for k, v in final.items()))
+```
+
+## Задание 7. Barren plateau (повышенный балл)
+
+Случайный hardware-efficient анзац глубины $\sim n$, $n = 2\ldots12$. Дисперсия $\partial C/\partial\theta_1$ по 200 случайным наборам параметров для:
+
+- глобальной функции стоимости $C = 1 - \lvert\langle0\dots0|\psi\rangle\rvert^2$;
+- локальной $C = 1 - \frac1n\sum\langle Z_i\rangle$-подобной.
+
+*Контроль:* для глобальной функции — экспоненциальное убывание (прямая в полулогарифмическом масштабе).
+
+Анзац: $L$ слоёв «$R_y R_z$ на каждом кубите + цепочка CZ», в конце ещё слой поворотов ($2n(L + 1)$ параметров, $\theta_1$ — угол первого $R_y$ на кубите 1); параметры равномерны на $[0, 2\pi)$. Локальная стоимость $C_L = 1 - \frac1n\sum_i\langle\psi\rvert\,\lvert0\rangle\langle0\rvert_i\,\lvert\psi\rangle = \frac12 - \frac1{2n}\sum_i\langle Z_i\rangle$ (I.16, (3.2)). Посчитайте три серии: $C_G$ при $L = n$, $C_L$ при $L = n$ и $C_L$ при $L = 2$. Для скорости обрабатывайте все 200 наборов параметров сразу (массив состояний $2^n\times200$).
+
+```{python}
+def grads_first(n, layers, kind, samples, rng):
+    """Массив из samples значений ∂C/∂θ_1 (правило сдвига) для случайных параметров; kind ∈ {'global', 'local'}."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+ns = np.array([2, 4, 6, 8, 10, 12])
+series = {"C_G, L = n": ("global", None), "C_L, L = n": ("local", None), "C_L, L = 2": ("local", 2)}
+labels = {"C_G, L = n": "$C_G$, $L = n$", "C_L, L = n": "$C_L$, $L = n$", "C_L, L = 2": "$C_L$, $L = 2$"}
+# var_bp[имя] — массив дисперсий ∂C/∂θ_1 для n из ns
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+for (name, v), mk in zip(var_bp.items(), "osd"):
+    if name.endswith("L = 2"):
+        fit_lab = f"$\\propto n^{{{np.polyfit(np.log(ns[1:]), np.log(v[1:]), 1)[0]:.2f}}}$"
+    else:
+        fit_lab = f"$\\approx 2^{{{np.polyfit(ns[1:], np.log2(v[1:]), 1)[0]:.2f}n}}$"
+    ax.semilogy(ns, v, mk + "-", label=f"{labels[name]}: {fit_lab}")
+ax.set_xlabel("число кубитов $n$")
+ax.set_ylabel(r"$\mathrm{Var}\,[\partial C/\partial\theta_1]$")
+ax.legend(fontsize=9)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+g2 = grads_first(2, 1, "global", 5, np.random.default_rng(1))
+assert g2.shape == (5,)
+vg, vl2 = var_bp["C_G, L = n"], var_bp["C_L, L = 2"]
+fit = np.polyfit(ns[1:], np.log2(vg[1:]), 1)
+resid = np.log2(vg[1:]) - np.polyval(fit, ns[1:])
+assert -2.4 < fit[0] < -1.4, f"наклон log2 Var для C_G: {fit[0]:.2f}"
+assert np.abs(resid).max() < 1.0, "для C_G точки должны лежать на прямой в полулогарифмическом масштабе"
+pw = np.polyfit(np.log(ns[1:]), np.log(vl2[1:]), 1)[0]
+assert -2.7 < pw < -1.3, f"C_L при L = 2: степень {pw:.2f}"
+assert vg[-1] < vl2[-1] / 50 and vg[-1] < var_bp["C_L, L = n"][-1]
+print(f"✓ задание 7: C_G при L = n — Var ≈ 2^({fit[0]:.2f} n) (экспоненциально), C_L при L = 2 — Var ∝ n^({pw:.2f}); "
+      f"при n = 12: {vg[-1]:.1e} против {vl2[-1]:.1e}")
+```
+
+## Дополнительное задание (*)
+
+QAOA для MaxCut на случайном 3-регулярном графе с 8 вершинами, $p = 1\ldots3$. Коэффициент аппроксимации и сравнение с алгоритмом Гоэманса–Уильямсона ($\approx0{,}878$) и с точным перебором.
+
+Коэффициент аппроксимации QAOA — $\max_{\boldsymbol\gamma,\boldsymbol\beta}\langle C\rangle/\text{MaxCut}$ (состояние (2.1) лекции I.16, лучший из нескольких стартов оптимизатора). Гоэманс–Уильямсон: SDP-релаксация $\max\sum_{(u,v)\in E}\frac{1 - X_{uv}}2$, $X\succeq0$, $X_{uu} = 1$ (cvxpy), затем случайное округление гиперплоскостью (1000 раз): средний разрез и лучший.
+
+```{python}
+def random_3reg(nv, rng):
+    """Случайный 3-регулярный граф (модель конфигураций, без петель и кратных рёбер)."""
+    while True:
+        stubs = np.repeat(np.arange(nv), 3)
+        rng.shuffle(stubs)
+        e = [tuple(int(x) for x in sorted(stubs[i:i + 2])) for i in range(0, len(stubs), 2)]
+        if all(u != v for u, v in e) and len(set(e)) == len(e):
+            return sorted(e)
+
+
+nv = 8
+edges = random_3reg(nv, rng)
+print("рёбра:", edges)
+
+
+def cut_values(nv, edges):
+    """Вектор длины 2^nv: размер разреза для каждой строки z (диагональ оператора C)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def qaoa_expectation(params, Cd):
+    """⟨γ,β|C|γ,β⟩ для состояния (2.1); params = (γ_1…γ_p, β_1…β_p), Cd — диагональ C."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def gw_cuts(nv, edges, rounds, rng):
+    """Гоэманс–Уильямсон: (значение SDP, массив размеров разрезов после rounds случайных округлений)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# Cd — диагональ C; maxcut — точный перебор; ratio[p] — коэффициент аппроксимации QAOA при p = 1, 2, 3;
+# sdp, gw — результат gw_cuts
+# ВАШ КОД
+raise NotImplementedError
+print(f"MaxCut = {maxcut:.0f}; QAOA: " + ", ".join(f"p = {p}: {r:.4f}" for p, r in ratio.items())
+      + f"; SDP = {sdp:.3f}; ГУ: средний разрез / MaxCut = {gw.mean() / maxcut:.3f}, лучший = {gw.max():.0f}")
+```
+
+```{python}
+b8 = bits_of(nv)
+assert maxcut == max(sum(int(z[u] != z[v]) for u, v in edges) for z in b8), "MaxCut найден неверно"
+assert len(Cd) == 256 and abs(qaoa_expectation(np.zeros(2), Cd) - len(edges) / 2) < 1e-9   # γ = β = 0: случайная строка
+assert 0.6924 - 1e-3 < ratio[1] <= ratio[2] + 1e-6 <= ratio[3] + 2e-6 <= 1 + 2e-6, ratio
+assert sdp >= maxcut - 1e-4 and np.all(gw <= maxcut)
+assert gw.mean() / maxcut > 0.878 - 3 * gw.std() / sqrt(len(gw)) / maxcut
+print(f"✓ дополнительное задание: QAOA {ratio[1]:.3f} → {ratio[2]:.3f} → {ratio[3]:.3f} (p = 1, 2, 3); "
+      f"ГУ: SDP {sdp:.2f} ≥ MaxCut {maxcut:.0f}, средний разрез {gw.mean() / maxcut:.3f} ≥ 0,878, лучший {gw.max():.0f}")
+```
+
+## Контрольные вопросы
+
+1. Почему формула Троттера второго порядка почти не дороже первого?
+2. Почему энергия VQE — верхняя оценка энергии основного состояния (принцип Ритца) и почему это перестаёт выполняться при шуме и mitigation?
+3. Что такое barren plateau и почему он не лечится выбором оптимизатора?
+4. Каких «мелких шрифтов» требует HHL, чтобы давать экспоненциальное ускорение?
