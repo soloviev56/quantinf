@@ -1,0 +1,538 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР11_Томография_и_RB/решение.qmd, затем `labs.py build`.
+title: "ЛР11. Характеризация: томография и randomized benchmarking"
+jupyter: python3
+---
+
+**Лекция:** [II.3](../../Лекции/Часть_II/II.03_Характеризация/лекция.qmd). **Стек:** Qiskit (`quantum_info.random_clifford`), Aer с моделями шума; qiskit-experiments — для сверки, если совместим с текущей версией.
+
+**Цель:** реализовать томографию и RB своими руками; понять, что именно измеряет каждый метод и как на него влияют ошибки SPAM.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции томографии и RB после проверки перенесите в `qlib` (например, `qlib/tomography.py`), а проверки — в `tests/` (см. общие положения практикума). Вспомогательные функции в ячейке подготовки (матрицы Паули, группа Клиффорда кубита) можно заменить своими из `qlib`.
+
+**Соглашения.** В заданиях 1 и 6 (NumPy) порядок кубитов «книжный»: первый множитель `np.kron` — кубит 0, исход — двоичная строка, где кубит 0 — старший бит. В заданиях 2–5 и в дополнительном (Qiskit, Aer) — порядок Qiskit: кубит 0 — младший бит, строка Паули `Pauli("XZ")` означает $X$ на кубите 1 и $Z$ на кубите 0. Матрица Чоя — по соглашению курса, $J = \sum_{ij}\lvert i\rangle\langle j\rvert\otimes\Phi(\lvert i\rangle\langle j\rvert)$ с целыми индексами базиса Qiskit; она совпадает с `qiskit.quantum_info.Choi(...).data` (ЛР9). Верность процесса $F_{\text{pro}}(\Phi, U) = \operatorname{Tr}(J_\Phi J_U)/d^2$, средняя $F_{\text{avg}} = (dF_{\text{pro}} + 1)/(d + 1)$ (лекция II.1, §7). Время в моделях шума — в наносекундах.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите модель затухания RB: $P(m) = A\cdot p^m + B$;
+- выразите ошибку на клиффордов гейт (EPC) через $p$: $r = (1 - p)(d - 1)/d$.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import itertools
+import time
+from math import pi, sqrt
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import curve_fit
+from qiskit import QuantumCircuit
+from qiskit.circuit.library import CXGate, UnitaryGate
+from qiskit.quantum_info import (Choi, DensityMatrix, Kraus, Operator, Pauli, Statevector, SuperOp,
+                                 average_gate_fidelity, process_fidelity, random_clifford)
+from qiskit_aer import AerSimulator
+from qiskit_aer.noise import NoiseModel, ReadoutError, depolarizing_error, thermal_relaxation_error
+
+rng = np.random.default_rng(2026)
+
+
+def new_seed():
+    """Зерно для Aer из общего генератора: передавайте в run(..., seed_simulator=new_seed())."""
+    return int(rng.integers(2**31))
+
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+Hd = np.array([[1, 1], [1, -1]], dtype=complex) / sqrt(2)
+Sdg = np.diag([1, -1j])
+PAULI = {"I": I2, "X": X, "Y": Y, "Z": Z}
+# поворот перед измерением в Z: BASIS_ROT[b] · P_b · BASIS_ROT[b]† = Z
+BASIS_ROT = {"X": Hd, "Y": Hd @ Sdg, "Z": I2}
+
+
+def dag(A):
+    return A.conj().T
+
+
+def kron(*ms):
+    out = np.eye(1, dtype=complex)
+    for m in ms:
+        out = np.kron(out, m)
+    return out
+
+
+def pauli_book(label):
+    """Паули-строка в книжном порядке: label[0] — первый множитель (кубит 0)."""
+    return kron(*[PAULI[c] for c in label])
+
+
+def haar_state(d):
+    psi = rng.normal(size=d) + 1j * rng.normal(size=d)
+    return psi / np.linalg.norm(psi)
+
+
+def rand_dm(d):
+    G = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))
+    return G @ dag(G) / np.trace(G @ dag(G)).real
+
+
+def canon(U):
+    """Матрица с фиксированной глобальной фазой (первый ненулевой элемент вещественный > 0)."""
+    u = U.reshape(-1)
+    k = np.argmax(np.abs(u) > 1e-9)
+    return U / (u[k] / abs(u[k]))
+
+
+# 24 клиффорда кубита (с точностью до фазы) — обход в ширину по H и S; можно заменить своими из qlib
+CLIFF1, _front = [I2], [I2]
+while _front:
+    _new = []
+    for U in _front:
+        for G in (Hd, np.diag([1, 1j])):
+            V = canon(G @ U)
+            if not any(np.allclose(V, W) for W in CLIFF1):
+                CLIFF1.append(V)
+                _new.append(V)
+    _front = _new
+assert len(CLIFF1) == 24
+```
+
+## Задание 1. Томография состояний
+
+$n = 1$–3 кубита.
+
+- Оценка линейной инверсией по паули-ожиданиям.
+- Метод максимального правдоподобия (или быстрая проекция на множество матриц плотности — Smolin–Gambetta–Smith).
+- Верность от числа запусков для обоих методов.
+- Покажите, что линейная инверсия даёт отрицательные собственные значения.
+
+*Постановка* (лекция II.3, §1): $3^n$ настроек — строки из `"X"`, `"Y"`, `"Z"` длины $n$ (на каждом кубите измеряется своя паули); исходы моделируются по точным вероятностям (`rng.multinomial`). Цели — случайные чистые состояния; число запусков на настройку 100, $10^3$, $10^4$, по 20 повторов. Делайте **обе** физические оценки (SGS и МП), чтобы сравнить их.
+
+```{python}
+def measure_settings(rho, n, shots, rng):
+    """Словарь {настройка: частоты 2^n исходов} для всех 3^n настроек (shots = 0 — точные вероятности).
+    Исход k — двоичная запись, кубит 0 — старший бит; бит 0 ↔ собственное значение +1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def linear_inversion(data, n):
+    """ρ̂ = 2^{-n} Σ_P ⟨P⟩̂ P, каждое ⟨P⟩ — среднее по всем совместимым настройкам."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def sgs_project(mu):
+    """Ближайшая к эрмитовой mu (след 1) матрица плотности в норме Фробениуса (Смолин–Гамбетта–Смит)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def mle(data, n, iters=1000):
+    """Максимальное правдоподобие (итерации RρR) по всем исходам всех настроек."""
+    # ВАШ КОД
+    raise NotImplementedError
+```
+
+```{python}
+shots_list = (100, 1000, 10000)
+reps = 20
+targets = {n: haar_state(2**n) for n in (1, 2, 3)}
+# F_li[(n, s)] — средняя по reps «верность» ⟨ψ|ρ̂|ψ⟩ линейной оценки; infid_sgs[(n, s)], infid_mle[(n, s)] —
+# средние 1 − ⟨ψ|ρ̂|ψ⟩ для SGS и МП; neg_frac[(n, s)] — доля линейных оценок с λ_min < 0
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.4, 4))
+for n, c in zip((1, 2, 3), ("C0", "C1", "C2")):
+    ax.loglog(shots_list, [infid_sgs[(n, s)] for s in shots_list], "o--", color=c, mfc="none", label=f"SGS, $n = {n}$")
+    ax.loglog(shots_list, [infid_mle[(n, s)] for s in shots_list], "s-", color=c, label=f"МП, $n = {n}$")
+ax.set_xlabel("запусков на настройку")
+ax.set_ylabel("$1 - \\langle\\psi|\\hat\\rho|\\psi\\rangle$")
+ax.legend(fontsize=8, ncol=2)
+plt.tight_layout()
+plt.show()
+print(" n  запусков  лин. инв.   1−F (SGS)   1−F (МП)   доля ρ̂ с λ<0")
+for n in (1, 2, 3):
+    for s in shots_list:
+        print(f" {n}  {s:7d}   {F_li[(n, s)]:.5f}    {infid_sgs[(n, s)]:.2e}    {infid_mle[(n, s)]:.2e}     {neg_frac[(n, s)]:.2f}")
+```
+
+```{python}
+for n in (1, 2, 3):                                     # без шума линейная инверсия точна
+    r = rand_dm(2**n)
+    d0 = measure_settings(r, n, 0, rng)
+    assert len(d0) == 3**n and all(abs(v.sum() - 1) < 1e-12 for v in d0.values())
+    assert np.allclose(linear_inversion(d0, n), r), "линейная инверсия по точным вероятностям должна быть точной"
+    ds = measure_settings(r, n, 50, rng)
+    assert all(np.allclose(v * 50, np.round(v * 50)) for v in ds.values()), "частоты — целые отсчёты / shots"
+A = rand_dm(4) + 0.3 * np.diag([1, -1, 1, -1])           # эрмитова, след 1, не PSD
+A /= np.trace(A).real
+P = sgs_project(A)
+assert np.linalg.eigvalsh(P).min() > -1e-12 and np.isclose(np.trace(P).real, 1)
+assert np.linalg.norm(A - P) <= min(np.linalg.norm(A - ((1 - t) * P + t * rand_dm(4))) for t in (0.01, 0.1) for _ in range(200)) + 1e-12
+r = rand_dm(4)
+assert np.allclose(sgs_project(r), r), "физическую матрицу проекция не меняет"
+rm = mle(measure_settings(r, 2, 300, rng), 2)
+assert np.linalg.eigvalsh(rm).min() > -1e-10 and np.isclose(np.trace(rm).real, 1)
+sl = {(n, k): np.polyfit(np.log(shots_list), np.log([d[(n, s)] for s in shots_list]), 1)[0]
+      for n in (1, 2, 3) for k, d in (("sgs", infid_sgs), ("mle", infid_mle))}
+assert all(-0.9 < v < -0.3 for v in sl.values()), sl
+assert all(infid_mle[(3, s)] < infid_sgs[(3, s)] for s in shots_list), "при n = 3 МП точнее проекции"
+assert all(abs(F_li[k] - 1) < 0.03 for k in F_li), "линейная оценка несмещена: ⟨ψ|ρ̂|ψ⟩ ≈ 1"
+assert all(neg_frac[(n, s)] >= 0.8 for n in (2, 3) for s in shots_list), "при n ≥ 2 линейная оценка почти всегда не PSD"
+print(f"✓ задание 1: линейная инверсия точна без шума; доля нефизичных оценок при n = 2, 3 — не ниже "
+      f"{min(neg_frac[(n, s)] for n in (2, 3) for s in shots_list):.2f}; 1 − F ∝ N^a, a от "
+      f"{min(sl.values()):.2f} до {max(sl.values()):.2f}; МП точнее SGS при n = 3")
+```
+
+## Задание 2. Томография процесса
+
+Томография процесса зашумлённого CNOT (модель Aer: деполяризующий шум + тепловая релаксация). Реконструируйте матрицу Чоя и сравните с точным каналом, полученным из модели шума. Вычислите верность процесса.
+
+*Постановка:* шум только на `cx`: двухкубитная деполяризация $\lambda = 0{,}01$ (`depolarizing_error`), затем тепловая релаксация обоих кубитов за время гейта 300 нс при $T_1 = 50$ мкс, $T_2 = 70$ мкс. Входы — 16 произведений $\{\lvert0\rangle, \lvert1\rangle, \lvert+\rangle, \lvert{+i}\rangle\}^{\otimes2}$, на выходе — 9 паули-настроек (всего 144 схемы), по 4000 запусков; однокубитные гейты приготовления и поворотов — без шума. Точный канал — `SuperOp(CXGate())`, затем канал ошибки (`err.to_quantumchannel()`). Чоя собирайте по линейности: разложите $\lvert i\rangle\langle j\rvert$ по 16 входным состояниям (обобщение (2.1) лекции II.3). Для сверки — `ProcessTomography` из qiskit-experiments: с настройками по умолчанию (оценка проецируется на физические каналы, `rescale_positive=True`) и без проекции (`analysis.set_options(rescale_positive=False)`).
+
+```{python}
+T1q, T2q, t_cx, lam_cx = 50e3, 70e3, 300, 0.01
+err_cx = depolarizing_error(lam_cx, 2).compose(
+    thermal_relaxation_error(T1q, T2q, t_cx).tensor(thermal_relaxation_error(T1q, T2q, t_cx)))
+noise_cx = NoiseModel()
+noise_cx.add_all_qubit_quantum_error(err_cx, ["cx"])
+U_cx = Operator(CXGate()).data                          # порядок Qiskit: управляющий — кубит 0
+PREP = {"0": [], "1": ["x"], "+": ["h"], "+i": ["h", "s"]}
+ROT = {"X": ["h"], "Y": ["sdg", "h"], "Z": []}
+
+
+def F_pro(J, U):
+    """Верность процесса Tr(J J_U)/d² для матрицы Чоя J (соглашение курса) и унитарного U."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def process_tomography(noise_model, shots):
+    """Матрица Чоя CNOT (4·4 × 4·4, порядок Qiskit) по 16 входам × 9 настройкам на Aer с noise_model."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# J_exact — точная матрица Чоя зашумлённого CNOT; J_est — томография (4000 запусков);
+# F_exact, F_est — верности процесса; dist_J = ½‖J_est − J_exact‖₁ / 4 (расстояние следа нормированных Чоя);
+# F_qe, F_qe_raw — верность процесса из qiskit_experiments ProcessTomography на той же модели шума
+#                  (по умолчанию и с rescale_positive=False)
+# ВАШ КОД
+raise NotImplementedError
+
+ev = np.linalg.eigvalsh(J_est)
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.6))
+im = ax[0].imshow(np.abs(J_est - J_exact), cmap="viridis")
+ax[0].set_title("$|J_{\\mathrm{est}} - J_{\\mathrm{exact}}|$", fontsize=10)
+plt.colorbar(im, ax=ax[0], fraction=0.046)
+ax[1].bar(range(16), np.sort(ev)[::-1], color=["C0" if v >= 0 else "C3" for v in np.sort(ev)[::-1]])
+ax[1].set_yscale("symlog", linthresh=1e-3)
+ax[1].set_xlabel("номер собственного значения")
+ax[1].set_ylabel("собственные значения $J_{\\mathrm{est}}$")
+ax[1].set_title("отрицательные (красные) — шум выборки", fontsize=10)
+plt.tight_layout()
+plt.show()
+print(f"F_pro: точная {F_exact:.5f}, томография {F_est:.5f}, qiskit-experiments {F_qe:.5f} "
+      f"(без проекции {F_qe_raw:.5f}); "
+      f"расстояние Чоя {dist_J:.4f}; min λ(J_est) = {ev.min():.1e}")
+```
+
+```{python}
+assert J_exact.shape == J_est.shape == (16, 16)
+assert abs(F_exact - process_fidelity(SuperOp(CXGate()).compose(err_cx.to_quantumchannel()), Operator(CXGate()))) < 1e-10, \
+    "F_pro(J, U) должна совпадать с qiskit process_fidelity"
+assert abs(F_pro(Choi(Operator(CXGate())).data, U_cx) - 1) < 1e-12
+assert np.isclose(np.trace(J_est).real, 4, atol=1e-6), "Tr J = d (соглашение курса)"
+assert np.allclose(J_est, J_est.conj().T, atol=1e-10)
+assert abs(F_est - F_exact) < 0.01 and dist_J < 0.12, (F_est, F_exact, dist_J)
+assert abs(F_qe_raw - F_exact) < 0.01 and F_qe < F_exact, (F_qe, F_qe_raw)
+print(f"✓ задание 2: томография даёт F_pro = {F_est:.4f} при точной {F_exact:.4f} (qiskit-experiments без проекции "
+      f"{F_qe_raw:.4f}, с проекцией на физические каналы {F_qe:.4f}); "
+      f"расстояние нормированных Чоя {dist_J:.3f}")
+```
+
+## Задание 3. Влияние SPAM
+
+Добавьте ошибку считывания 2–5 %. Покажите, что томография процесса даёт смещённую верность гейта.
+
+*Постановка:* к модели задания 2 добавьте симметричную ошибку считывания $e = 0;\ 0{,}02;\ 0{,}035;\ 0{,}05$ на каждом кубите (`ReadoutError`), 20 000 запусков на настройку. Сравните смещение с оценкой лекции: для гейта, близкого к идеальному клиффорду, считывание сжимает паули-компоненту веса $w$ в $(1 - 2e)^w$ раз, и $F_{\text{pro}}\to F_{\text{pro}}(1 - \frac32e)^2$ (двухкубитный аналог $1 - \frac32e$ из §2.2 лекции II.3).
+
+```{python}
+e_ro = np.array([0, 0.02, 0.035, 0.05])
+# F_spam[i] — F_pro из томографии при ошибке считывания e_ro[i]
+# ВАШ КОД
+raise NotImplementedError
+
+ef = np.linspace(0, 0.05, 50)
+fig, ax = plt.subplots(figsize=(5.6, 3.6))
+ax.plot(100 * e_ro, F_spam, "o", label="томография процесса")
+ax.plot(100 * ef, F_exact * (1 - 1.5 * ef) ** 2, "k--", lw=1, label="$F_{\\mathrm{pro}}(1 - 3e/2)^2$")
+ax.axhline(F_exact, color="C2", lw=1, label="истинная верность гейта")
+ax.set_xlabel("ошибка считывания $e$, %")
+ax.set_ylabel("$F_{\\mathrm{pro}}$ по томографии")
+ax.legend(fontsize=8, loc="lower left")
+plt.tight_layout()
+plt.show()
+print("e:", e_ro, " F_pro:", np.round(F_spam, 4), " смещение:", np.round(F_exact - F_spam, 4))
+```
+
+```{python}
+assert len(F_spam) == len(e_ro)
+assert abs(F_spam[0] - F_exact) < 0.006
+assert np.all(np.diff(F_spam) < 0), "ошибка считывания уменьшает оценку верности"
+assert np.allclose(F_spam / F_exact, (1 - 1.5 * e_ro) ** 2, atol=0.01), np.round(F_spam / F_exact, 4)
+assert F_exact - F_spam[-1] > 5 * (1 - F_exact), "при e = 5 % смещение больше самой ошибки гейта"
+print(f"✓ задание 3: при e = 5 % томография даёт F_pro = {F_spam[-1]:.4f} вместо {F_exact:.4f} — смещение "
+      f"{F_exact - F_spam[-1]:.3f}, в {(F_exact - F_spam[-1]) / (1 - F_exact):.0f} раз больше ошибки гейта")
+```
+
+## Задание 4. Однокубитный RB
+
+Собственная реализация: случайные клиффордовы последовательности длины $m = 1\ldots500$, обращающий гейт, по 30 последовательностей на длину.
+
+- Аппроксимация $A\cdot p^m + B$, оценка EPC.
+- Сравнение с ошибкой, заданной в модели шума.
+- Покажите, что ошибка считывания меняет $A$ и $B$, но не $p$.
+
+*Постановка:* каждый клиффорд — один гейт `UnitaryGate(C, label="clif")`, шум задан для метки `"clif"`: тепловая релаксация за 100 нс ($T_1 = 50$, $T_2 = 70$ мкс) и деполяризация $0{,}002$. «Ошибка в модели» — $r = 1 - F_{\text{avg}}$ этого канала (`average_gate_fidelity`). Длины $m$ = 1, 2, 5, 10, 20, 50, 100, 150, 200, 300, 400, 500, по 1000 запусков на последовательность. Ошибка считывания — несимметричная: $P(1\mid0) = 2\,\%$, $P(0\mid1) = 5\,\%$; используйте **те же** последовательности. Случайные клиффорды — из `CLIFF1` (или `random_clifford(1)`), обращающий — сопряжённое произведение.
+
+```{python}
+err_clif = thermal_relaxation_error(T1q, T2q, 100).compose(depolarizing_error(0.002, 1))
+noise_rb = NoiseModel()
+noise_rb.add_all_qubit_quantum_error(err_clif, ["clif"])
+noise_rb_ro = NoiseModel()
+noise_rb_ro.add_all_qubit_quantum_error(err_clif, ["clif"])
+noise_rb_ro.add_all_qubit_readout_error(ReadoutError([[0.98, 0.02], [0.05, 0.95]]))
+lengths = np.array([1, 2, 5, 10, 20, 50, 100, 150, 200, 300, 400, 500])
+nseq, shots_rb = 30, 1000
+seqs = {int(m): [rng.integers(0, 24, size=m) for _ in range(nseq)] for m in lengths}
+rb_model = lambda m, A, p, B: A * p**m + B
+
+
+def rb_circuit(idx, interleave=None):
+    """Схема RB: клиффорды CLIFF1[k] (k из idx), после каждого — interleave = (матрица, метка) или ничего,
+    в конце — обращающий клиффорд (метка "clif") и измерение."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def run_rb(noise_model, interleave=None):
+    """Средняя по последовательностям вероятность выживания для каждой длины и подгонка.
+    Возвращает (means, popt, perr): popt = (A, p, B), perr — стандартные ошибки."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# r_model — 1 − F_avg канала err_clif; means, popt, perr — RB без ошибки считывания; r_rb = (1 − p)/2;
+# means_ro, popt_ro, perr_ro — то же с ошибкой считывания
+# ВАШ КОД
+raise NotImplementedError
+
+mf = np.linspace(1, 500, 300)
+fig, ax = plt.subplots(figsize=(6.4, 3.8))
+ax.plot(lengths, means, "o", label="без ошибки считывания")
+ax.plot(mf, rb_model(mf, *popt), "C0-", lw=1)
+ax.plot(lengths, means_ro, "s", mfc="none", label="считывание 2 % / 5 %")
+ax.plot(mf, rb_model(mf, *popt_ro), "C1--", lw=1)
+ax.set_xlabel("длина последовательности $m$")
+ax.set_ylabel("вероятность выживания $P(m)$")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for name, (A_, p_, B_), dp in (("без SPAM ", popt, perr[1]), ("со SPAM  ", popt_ro, perr_ro[1])):
+    print(f"{name}: A = {A_:.4f}, p = {p_:.6f} ± {dp:.6f}, B = {B_:.4f}, r = {(1 - p_) / 2:.3e}")
+print(f"ошибка в модели: r = 1 − F_avg = {r_model:.3e}")
+```
+
+```{python}
+assert len(means) == len(means_ro) == len(lengths) and np.all(np.diff(means[:6]) < 0.01)
+r_true = 1 - average_gate_fidelity(Kraus(err_clif.to_quantumchannel()))
+assert abs(r_model - r_true) < 1e-12
+assert abs(r_rb / r_true - 1) < 0.15, f"EPC из RB {r_rb:.3e} против модели {r_true:.3e}"
+assert abs(popt_ro[1] - popt[1]) < 4 * np.hypot(perr[1], perr_ro[1]) + 2e-5, "ошибка считывания не меняет p"
+# считывание входит только в эффект E: A → A(1 − 0,02 − 0,05), B → 0,98 B + 0,05 (1 − B)
+assert abs(popt_ro[0] - 0.93 * popt[0]) < 0.02 and abs(popt_ro[2] - (0.98 * popt[2] + 0.05 * (1 - popt[2]))) < 0.02, \
+    "ошибка считывания должна менять A и B по модели (3.2)"
+assert popt[0] - popt_ro[0] > 0.01, "A уменьшается"
+print(f"✓ задание 4: EPC = {r_rb:.3e} при r = {r_true:.3e} в модели; со считыванием p = {popt_ro[1]:.5f} "
+      f"(без — {popt[1]:.5f}), A: {popt[0]:.3f} → {popt_ro[0]:.3f}, B: {popt[2]:.3f} → {popt_ro[2]:.3f}")
+```
+
+## Задание 5. Interleaved RB
+
+Interleaved RB для гейта $X$ (или CNOT на двух кубитах — на повышенный балл). Оценка ошибки конкретного гейта.
+
+*Постановка:* гейт $X$ — `UnitaryGate(X, label="xg")` с собственным шумом: деполяризация $0{,}006$, затем тот же канал, что у клиффордов (`err_clif`). Вставьте его после каждого случайного клиффорда, найдите $p_{\text{int}}$ и оценку (3.4) лекции II.3: $r_X\approx(1 - p_{\text{int}}/p)/2$. Сравните с истинной $1 - F_{\text{avg}}$ шума гейта.
+
+```{python}
+err_x = depolarizing_error(0.006, 1).compose(err_clif)
+noise_irb = NoiseModel()
+noise_irb.add_all_qubit_quantum_error(err_clif, ["clif"])
+noise_irb.add_all_qubit_quantum_error(err_x, ["xg"])
+# means_int, popt_int — interleaved RB (те же последовательности); rX_est — оценка (3.4); rX_true — 1 − F_avg(err_x)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.4, 3.6))
+ax.plot(lengths, means, "o", label=f"стандартный RB: $p$ = {popt[1]:.5f}")
+ax.plot(mf, rb_model(mf, *popt), "C0-", lw=1)
+ax.plot(lengths, means_int, "^", label=f"interleaved X: $p_{{\\mathrm{{int}}}}$ = {popt_int[1]:.5f}")
+ax.plot(mf, rb_model(mf, *popt_int), "C1--", lw=1)
+ax.set_xlabel("длина последовательности $m$")
+ax.set_ylabel("$P(m)$")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"r_X: оценка {rX_est:.3e}, истинная {rX_true:.3e} (расхождение {rX_est / rX_true - 1:+.1%})")
+```
+
+```{python}
+assert len(means_int) == len(lengths) and popt_int[1] < popt[1]
+assert abs(rX_true - (1 - average_gate_fidelity(Kraus(err_x.to_quantumchannel())))) < 1e-12
+assert abs(rX_est / rX_true - 1) < 0.2, f"оценка r_X = {rX_est:.3e}, истинная {rX_true:.3e}"
+print(f"✓ задание 5: interleaved RB даёт r_X = {rX_est:.2e} при истинной {rX_true:.2e} "
+      f"(расхождение {abs(rX_est / rX_true - 1):.0%})")
+```
+
+## Задание 6. Классические тени
+
+Случайные паули-измерения для GHZ-состояния на $n = 4\ldots8$ кубитах. Оцените верность с GHZ и 10 паули-наблюдаемых. Сравните требуемое число запусков с полной томографией.
+
+*Постановка* (лекция II.3, §5): $N = 20\,000$ снимков на каждое $n$; снимок — случайные базисы $X/Y/Z$ на всех кубитах и исход, оценка $\hat\rho = \bigotimes_j(3U_j^\dagger\lvert b_j\rangle\langle b_j\rvert U_j - I)$. Для верности с GHZ используйте факторизацию: $\langle\mathrm{GHZ}\rvert\bigotimes_jA_j\lvert\mathrm{GHZ}\rangle = \frac12\sum_{(i,k)}\prod_j(A_j)_{ik}$ по $(i,k)\in\{(0,0), (1,1), (0,1), (1,0)\}$. Паули-строка веса $k$ оценивается как $3^k\prod(\pm1)$, если базисы совпали на её носителе, и 0 иначе. «Требуемое число запусков» для точности $\varepsilon = 0{,}05$ — $\widehat{\mathrm{Var}}/\varepsilon^2$ по выборочной дисперсии оценки верности; для томографии — $3^n\times1000$.
+
+```{python}
+ns6 = [4, 5, 6, 7, 8]
+N6, eps6 = 20000, 0.05
+
+
+def obs_labels(n):
+    """10 паули-наблюдаемых (книжный порядок, символ на кубит)."""
+    return ["ZZ" + "I" * (n - 2), "I" + "ZZ" + "I" * (n - 3), "Z" + "I" * (n - 2) + "Z", "Z" + "I" * (n - 1),
+            "XX" + "I" * (n - 2), "ZZZZ" + "I" * (n - 4), "X" * n, "Z" * n, "YY" + "X" * (n - 2),
+            "Y" + "X" * (n - 2) + "Y"]
+
+
+def ghz(n):
+    psi = np.zeros(2**n, complex)
+    psi[0] = psi[-1] = 1 / sqrt(2)
+    return psi
+
+
+def shadow_snapshots(psi, n, N, rng):
+    """N снимков: bases (N, n) — индексы 0, 1, 2 ↔ X, Y, Z; bits (N, n) — исходы (0 ↔ +1)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def ghz_fid_estimates(bases, bits):
+    """Оценки верности с GHZ по каждому снимку (массив длины N)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def pauli_estimates(bases, bits, label):
+    """Оценки ⟨P⟩ по каждому снимку для паули-строки label."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# F_shadow[n], var_shadow[n] — среднее и выборочная дисперсия оценки верности; obs_est[n][label], obs_true[n][label];
+# N_shadow[n] = var_shadow[n]/ε², N_tomo[n] = 3^n · 1000
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 2, figsize=(10.5, 3.7))
+ax[0].errorbar(ns6, [F_shadow[n] for n in ns6], yerr=[sqrt(var_shadow[n] / N6) for n in ns6], fmt="o", capsize=3)
+ax[0].axhline(1, color="k", lw=1, ls="--")
+ax[0].set_xlabel("$n$")
+ax[0].set_ylabel("оценка верности с GHZ")
+ax[0].set_title(f"{N6} снимков на точку", fontsize=10)
+ax[0].set_xticks(ns6)
+ax[1].set_xticks(ns6)
+ax[1].semilogy(ns6, [N_shadow[n] for n in ns6], "o-", label="тени: $\\widehat{\\mathrm{Var}}/\\varepsilon^2$")
+ax[1].semilogy(ns6, [N_tomo[n] for n in ns6], "s--", label="томография: $3^n\\cdot1000$")
+ax[1].set_xlabel("$n$")
+ax[1].set_ylabel("запусков для $\\varepsilon = 0{,}05$")
+ax[1].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for n in ns6:
+    print(f"n = {n}: F = {F_shadow[n]:.4f} ± {sqrt(var_shadow[n] / N6):.4f}, Var = {var_shadow[n]:.2f}, "
+          f"N(ε=0,05) = {N_shadow[n]:.0f} против {N_tomo[n]}")
+n = 6
+print("n = 6:", ", ".join(f"{lab}: {obs_est[n][lab]:+.3f} ({obs_true[n][lab]:+.0f})" for lab in obs_labels(n)))
+```
+
+```{python}
+VAR_EXACT = {4: 2.906, 5: 4.719, 6: 7.570, 7: 11.82, 8: 18.23}      # таблица лекции II.3, §5.2
+b_t, s_t = shadow_snapshots(ghz(3), 3, 30000, rng)
+assert b_t.shape == s_t.shape == (30000, 3) and set(np.unique(b_t)) <= {0, 1, 2}
+assert abs(np.mean(b_t == 2) - 1 / 3) < 0.02, "базисы должны выбираться равномерно"
+zz = (s_t[:, 0] == s_t[:, 1])[(b_t[:, 0] == 2) & (b_t[:, 1] == 2)]
+assert zz.mean() > 0.999, "в базисе ZZ исходы GHZ совпадают"
+for n in ns6:
+    se = sqrt(VAR_EXACT[n] / N6)
+    assert abs(F_shadow[n] - 1) < 5 * se, f"n = {n}: оценка верности {F_shadow[n]:.4f}"
+    assert abs(var_shadow[n] / VAR_EXACT[n] - 1) < 0.25, f"n = {n}: дисперсия {var_shadow[n]:.2f} против {VAR_EXACT[n]}"
+    for lab in obs_labels(n):
+        k = sum(c != "I" for c in lab)
+        assert abs(obs_est[n][lab] - obs_true[n][lab]) < 5 * sqrt(3**k / N6) + 1e-9, (n, lab)
+    assert set(obs_true[n]) == set(obs_labels(n)) and N_shadow[n] < N_tomo[n] / 10
+print(f"✓ задание 6: верность GHZ оценена при n = 4…8 в пределах 5σ, дисперсия растёт ≈ в "
+      f"{(var_shadow[8] / var_shadow[4]) ** 0.25:.2f} раза на кубит; 10 наблюдаемых в пределах 5σ; "
+      f"при n = 8 теням нужно {N_shadow[8]:.0f} запусков против {N_tomo[8]} у томографии")
+```
+
+## Дополнительное задание (*)
+
+Линейный XEB на случайных схемах с 5 кубитами: верность XEB от глубины при заданном шуме; сравнение с произведением верностей гейтов.
+
+*Постановка* (лекция II.3, §4.1): слой — случайные хааровские $U$ на всех кубитах (`qc.u` с $\theta = \arccos(1 - 2u)$, $\varphi$, $\lambda$ равномерными) и CZ «кирпичом» (пары $(0,1), (2,3)$ на чётных слоях, $(1,2), (3,4)$ на нечётных); шум Aer — `depolarizing_error(0.002, 1)` на `u` и `depolarizing_error(0.015, 2)` на `cz`. Глубины 4, 8, 12, 16, 20, по 20 схем. Идеальные вероятности $p$ — `Statevector`, распределение устройства $q$ — диагональ матрицы плотности Aer (`save_density_matrix`). Нормированный XEB (4.1), произведение $F_{\text{pro}}$ гейтов и истинная верность $\langle\psi\rvert\rho\lvert\psi\rangle$.
+
+```{python}
+n_x, lam1, lam2 = 5, 0.002, 0.015
+depths = [4, 8, 12, 16, 20]
+ncirc = 20
+noise_x = NoiseModel()
+noise_x.add_all_qubit_quantum_error(depolarizing_error(lam1, 1), ["u"])
+noise_x.add_all_qubit_quantum_error(depolarizing_error(lam2, 2), ["cz"])
+F1, F2 = 1 - lam1 + lam1 / 4, 1 - lam2 + lam2 / 16                 # F_pro деполяризации λ на 1 и 2 кубитах
+# xeb[i], fprod[i], fid[i] — средние по ncirc схемам нормированный XEB, Π F_pro и ⟨ψ|ρ|ψ⟩ при depths[i]
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.4, 3.7))
+ax.plot(depths, xeb, "o-", label="нормированный XEB (4.1)")
+ax.plot(depths, fid, "s--", label="верность $\\langle\\psi|\\rho|\\psi\\rangle$")
+ax.plot(depths, fprod, "^:", label="$\\prod F_{\\mathrm{pro}}$ гейтов")
+ax.set_xlabel("глубина схемы")
+ax.set_ylabel("оценка верности")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print("глубина:", depths, "\nXEB:", np.round(xeb, 4), "\nΠF:", np.round(fprod, 4), "\nверность:", np.round(fid, 4))
+```
+
+```{python}
+assert len(xeb) == len(fprod) == len(fid) == len(depths)
+assert np.all(np.diff(xeb) < 0) and np.all(np.diff(fprod) < 0)
+assert np.all(np.abs(xeb / fprod - 1) < 0.12), np.round(xeb / fprod, 3)
+assert np.all(np.abs(xeb - fid) < 0.05)
+print(f"✓ дополнительное задание: XEB/ΠF_pro от {np.min(xeb / fprod):.3f} до {np.max(xeb / fprod):.3f}; "
+      f"XEB следует за верностью (отклонение ≤ {np.abs(xeb - fid).max():.3f})")
+```
+
+## Контрольные вопросы
+
+1. Почему число измерений для полной томографии растёт экспоненциально?
+2. Что именно измеряет RB и почему это не то же самое, что верность конкретного гейта?
+3. Какие ошибки RB не видит (утечка, немарковость, когерентные ошибки)?
+4. Когда классические тени эффективны, а когда нет?
