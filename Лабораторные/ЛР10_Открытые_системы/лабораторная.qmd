@@ -1,0 +1,484 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР10_Открытые_системы/решение.qmd, затем `labs.py build`.
+title: "ЛР10. Открытые системы и декогеренция"
+jupyter: python3
+---
+
+**Лекция:** [II.2](../../Лекции/Часть_II/II.02_Уравнение_Линдблада/лекция.qmd). **Стек:** QuTiP (`mesolve`, `mcsolve`), SciPy (аппроксимация).
+
+**Цель:** моделировать уравнение Линдблада, извлекать $T_1$, $T_2$ и $T_2^*$ из «экспериментов»; увидеть отличия марковской и немарковской динамики.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Каналы из ЛР9 даны готовыми в ячейке подготовки — их можно заменить своими функциями из `qlib/channels.py`; полезные функции этой работы (модели и подгонки) перенесите в `qlib`, а проверки — в `tests/` (см. общие положения практикума).
+
+**Соглашения** (лекция II.2, «Обозначения»). Базис курса: $\lvert0\rangle$ — основное состояние, $\lvert1\rangle$ — возбуждённое, $Z = \operatorname{diag}(1, -1)$, $\sigma_- = \lvert0\rangle\langle1\rvert$ (понижает энергию), $P_1 = \langle1\rvert\rho\lvert1\rangle$. Гамильтониан задания 1 $H = \frac\omega2\sigma_z$ записан в «физической» конвенции $\sigma_z = \lvert1\rangle\langle1\rvert - \lvert0\rangle\langle0\rvert$; в обозначениях курса это $H = -\frac\omega2Z$, как в (3.7) лекции II.2 (на измеряемые $P_1$ знак не влияет). **Внимание:** в QuTiP `basis(2, 0)` — верхний уровень и `sigmam()` $= \lvert1\rangle\langle0\rvert$ в нашей записи; поэтому операторы курса (`qZ`, `qSM`, …) заданы в ячейке подготовки явно — пользуйтесь ими. Импульсы $R_x(\theta)$ мгновенные и идеальные. Время в заданиях 1, 2, 4 — в микросекундах, частоты — в рад/мкс.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- для оператора скачка $L = \sqrt\kappa\,\sigma_z$ найдите скорость затухания недиагонального элемента;
+- выведите связь $1/T_2 = 1/(2T_1) + 1/T_\varphi$ в своей конвенции.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import time
+from math import exp, pi, sqrt
+
+import numpy as np
+import matplotlib.pyplot as plt
+import qutip as qt
+from scipy.optimize import curve_fit
+
+rng = np.random.default_rng(2026)
+
+
+def new_seed():
+    """Зерно для mcsolve из общего генератора (повторный запуск ячейки даёт новые траектории)."""
+    return int(rng.integers(2**31))
+
+
+# матрицы курса (NumPy): |0⟩ — основное, |1⟩ — возбуждённое
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+SM = np.array([[0, 1], [0, 0]], dtype=complex)          # σ₋ = |0⟩⟨1|
+# те же операторы в QuTiP (не путать с qt.sigmam(): там другой порядок уровней)
+qX, qY, qZ, qSM = (qt.Qobj(M) for M in (X, Y, Z, SM))
+ket0, ket1 = qt.basis(2, 0), qt.basis(2, 1)
+P1_op = ket1.proj()                                     # проектор на |1⟩: P_1 = ⟨P1_op⟩
+
+
+def dag(A):
+    return A.conj().T
+
+
+def Rx(theta):
+    """Мгновенный идеальный импульс R_x(θ) (Qobj)."""
+    return (-1j * theta / 2 * qX).expm()
+
+
+def pulse(U, rho):
+    """ρ → U ρ U†."""
+    return U * rho * U.dag()
+
+
+def to_np(rho):
+    return rho.full() if isinstance(rho, qt.Qobj) else np.asarray(rho)
+
+
+def trace_dist(r1, r2):
+    """Расстояние следа D = ½‖ρ₁ − ρ₂‖₁ (Qobj или массивы)."""
+    return 0.5 * np.abs(np.linalg.eigvalsh(to_np(r1) - to_np(r2))).sum()
+
+
+# каналы из ЛР9 (можно заменить своими функциями из qlib/channels.py)
+def apply_channel(K, rho):
+    return sum(k @ rho @ dag(k) for k in K)
+
+
+def K_ad(g):
+    """Амплитудное затухание A_γ."""
+    return [np.array([[1, 0], [0, sqrt(1 - g)]], complex), np.array([[0, sqrt(g)], [0, 0]], complex)]
+
+
+def K_deph(p):
+    """Дефазировка D_p(ρ) = (1 − p)ρ + p ZρZ."""
+    return [sqrt(1 - p) * I2, sqrt(p) * Z]
+
+
+def K_gad(g, p):
+    """Обобщённое амплитудное затухание A_{γ,p}: (1.1) лекции II.2, неподвижная точка diag(p, 1 − p)."""
+    return [sqrt(p) * np.array([[1, 0], [0, sqrt(1 - g)]]), sqrt(p) * np.array([[0, sqrt(g)], [0, 0]]),
+            sqrt(1 - p) * np.array([[sqrt(1 - g), 0], [0, 1]]), sqrt(1 - p) * np.array([[0, 0], [sqrt(g), 0]])]
+
+
+def random_state(d=2):
+    G = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))
+    R = G @ dag(G)
+    return R / np.trace(R).real
+```
+
+## Задание 1. Релаксация и дефазировка
+
+$H = (\omega/2)\sigma_z$, операторы скачков $\sqrt{\gamma_1}\,\sigma_-$ и $\sqrt{\gamma_\varphi/2}\,\sigma_z$. Смоделируйте эксперименты:
+
+- инверсия-восстановление → $T_1$;
+- Рамзи → $T_2$.
+
+Аппроксимируйте экспонентами и проверьте связь из допуска.
+
+*Параметры:* $T_1 = 50$ мкс, $T_\varphi = 60$ мкс, $\omega = 0{,}3$ рад/мкс — расстройка во вращающейся системе (она и даёт полосы Рамзи). Инверсия-восстановление: $R_x(\pi)$ — ожидание $t$ — измерение; Рамзи: $R_x(\frac\pi2)$ — $t$ — $R_x(\frac\pi2)$ — измерение (лекция II.2, §4.1). «Эксперимент» — $P_1(t)$ из `mesolve` плюс шум выборки: 1000 запусков на точку (биномиальное распределение). Подгонку делайте по зашумлённым данным (`curve_fit`), с оценкой погрешности параметров.
+
+```{python}
+T1, Tphi, w = 50.0, 60.0, 0.3
+g1, gphi = 1 / T1, 1 / Tphi
+H1 = -w / 2 * qZ                                      # = (ω/2)σ_z в физической конвенции
+t1 = np.linspace(0, 200, 51)
+shots = 1000
+# c_ops1 — список операторов скачков (Qobj);
+# p_ir[k], p_ram[k] — точные P_1(t1[k]) из mesolve для инверсии-восстановления и Рамзи;
+# n_ir[k], n_ram[k] — число исходов «1» из shots (биномиальный шум);
+# T1_fit, T1_err, T2_fit, T2_err — подгонка по n_ir/shots, n_ram/shots и стандартные ошибки
+# ВАШ КОД
+raise NotImplementedError
+
+tf = np.linspace(0, 200, 600)
+fig, ax = plt.subplots(figsize=(6.6, 3.8))
+ax.errorbar(t1, n_ir / shots, yerr=np.sqrt(n_ir * (shots - n_ir)) / shots**1.5, fmt="o", ms=3, color="C2",
+            label="инверсия-восстановление")
+ax.plot(tf, np.exp(-tf / T1_fit), color="C2", lw=1, label=f"$e^{{-t/T_1}}$, $T_1$ = {T1_fit:.1f} мкс")
+ax.errorbar(t1, n_ram / shots, yerr=np.sqrt(n_ram * (shots - n_ram)) / shots**1.5, fmt="s", ms=3, color="C0",
+            label="Рамзи")
+ax.plot(tf, (1 + np.exp(-tf / T2_fit) * np.cos(w * tf)) / 2, color="C0", lw=1,
+        label=f"подгонка Рамзи, $T_2$ = {T2_fit:.1f} мкс")
+ax.set_xlabel("$t$, мкс")
+ax.set_ylabel("$P_1$")
+ax.legend(fontsize=8, loc="upper right")
+plt.tight_layout()
+plt.show()
+print(f"T1 = {T1_fit:.2f} ± {T1_err:.2f} мкс, T2 = {T2_fit:.2f} ± {T2_err:.2f} мкс; "
+      f"1/T2 = {1 / T2_fit:.5f}, 1/(2T1) + 1/Tφ = {1 / (2 * T1_fit) + 1 / Tphi:.5f}")
+```
+
+```{python}
+T2_th = 1 / (1 / (2 * T1) + 1 / Tphi)
+assert len(c_ops1) >= 1 and len(p_ir) == len(p_ram) == len(t1) == len(n_ir) == len(n_ram)
+assert np.abs(p_ir - np.exp(-t1 / T1)).max() < 1e-4, "инверсия-восстановление: P_1 = e^{−t/T1} (проверьте σ₋ и γ₁)"
+assert np.abs(p_ram - (1 + np.exp(-t1 / T2_th) * np.cos(w * t1)) / 2).max() < 1e-4, \
+    "Рамзи: P_1 = (1 + e^{−t/T2} cos ωt)/2 с 1/T2 = 1/(2T1) + 1/Tφ (проверьте множитель при σ_z)"
+assert np.all((n_ir >= 0) & (n_ir <= shots)) and not np.allclose(n_ir / shots, p_ir), "нужен шум выборки"
+assert abs(T1_fit / T1 - 1) < 0.1 and abs(T2_fit / T2_th - 1) < 0.1, (T1_fit, T2_fit)
+assert 0 < T1_err < 5 and 0 < T2_err < 5, "оцените погрешности подгонки"
+assert abs(1 / T2_fit - (1 / (2 * T1_fit) + 1 / Tphi)) * T2_fit < 0.1
+print(f"✓ задание 1: модель совпадает с (3.8); по зашумлённым данным T1 = {T1_fit:.1f} ± {T1_err:.1f} мкс, "
+      f"T2 = {T2_fit:.1f} ± {T2_err:.1f} мкс, 1/T2 ≈ 1/(2T1) + 1/Tφ")
+```
+
+## Задание 2. $T_2^*$ и спин-эхо
+
+Добавьте квазистатический шум расстройки (усреднение по гауссовому распределению $\delta\omega$).
+
+- Рамзи даёт $T_2^* < T_2$ и гауссову огибающую.
+- Спин-эхо ($\pi$-импульс посередине) восстанавливает $T_2$.
+- Постройте оба сигнала на одном графике.
+
+*Параметры:* $\delta\sim\mathcal N(\Delta, \sigma^2)$, $\sigma = 0{,}05$ рад/мкс, расстройка постоянна в течение запуска; Рамзи с намеренной расстройкой $\Delta = 0{,}3$ (полосы) и с $\Delta = 0$ (огибающая); эхо: $R_x(\frac\pi2)$ — $\frac t2$ — $R_x(\pi)$ — $\frac t2$ — $R_x(\frac\pi2)$. Усреднять можно квадратурой Гаусса–Эрмита (`np.polynomial.hermite_e.hermegauss`) или Монте-Карло по $\delta$. $T_2^*$ — время спада огибающей Рамзи до уровня $1/e$. Сравните с (4.2) лекции II.2.
+
+```{python}
+sig, Delta = 0.05, 0.3
+taus = np.linspace(0, 200, 41)
+# ram_D[k], ram_0[k] — усреднённый по δ сигнал Рамзи P_1(taus[k]) при Δ = 0,3 и при Δ = 0;
+# echo[k] — усреднённый сигнал спин-эха; T2s — T2* (уровень 1/e огибающей 2·ram_0 − 1);
+# T2_echo — T2 из подгонки эха экспонентой
+# ВАШ КОД
+raise NotImplementedError
+
+tf = np.linspace(0, 200, 800)
+env = lambda t: np.exp(-t / T2_th - sig**2 * t**2 / 2)
+fig, ax = plt.subplots(figsize=(6.8, 3.9))
+ax.plot(taus, ram_D, "o", ms=3, color="C0", label="Рамзи, $\\Delta = 0{,}3$ рад/мкс")
+ax.plot(tf, (1 + np.cos(Delta * tf) * env(tf)) / 2, color="C0", lw=0.7)
+ax.plot(taus, ram_0, "^", ms=4, color="C3", mfc="none", label=f"Рамзи, $\\Delta = 0$: $T_2^*$ = {T2s:.1f} мкс")
+ax.plot(tf, (1 + env(tf)) / 2, color="C3", lw=1, ls="--", label="(4.2): $e^{-t/T_2-\\sigma^2t^2/2}$")
+ax.plot(taus, echo, "s", ms=3, color="C1", label=f"спин-эхо: $T_2$ = {T2_echo:.1f} мкс")
+ax.plot(tf, (1 - np.exp(-tf / T2_th)) / 2, color="C1", lw=1)
+ax.set_xlabel("$t$, мкс")
+ax.set_ylabel("$P_1$")
+ax.legend(fontsize=8, loc="upper right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+ram_th = lambda D: (1 + np.cos(D * taus) * np.exp(-taus / T2_th - sig**2 * taus**2 / 2)) / 2
+assert len(ram_D) == len(ram_0) == len(echo) == len(taus)
+dev = max(np.abs(ram_D - ram_th(Delta)).max(), np.abs(ram_0 - ram_th(0)).max())
+assert dev < 0.02, f"Рамзи с квазистатическим шумом должен совпадать с (4.2), отклонение {dev:.3f}"
+assert np.abs(echo - (1 - np.exp(-taus / T2_th)) / 2).max() < 0.005, "эхо: P_1 = (1 − e^{−t/T2})/2 при любой δ"
+T2s_th = 19.56                                     # корень e^{−t/T2 − σ²t²/2} = e^{−1}
+assert abs(T2s / T2s_th - 1) < 0.03 and abs(T2_echo / T2_th - 1) < 0.03, (T2s, T2_echo)
+assert T2s < T2_echo
+print(f"✓ задание 2: Рамзи совпадает с (4.2) (отклонение {dev:.1e}); T2* = {T2s:.2f} мкс < T2 (эхо) = {T2_echo:.2f} мкс")
+```
+
+## Задание 3. Линдблад против Крауса
+
+Сравните решение `mesolve` с последовательным применением дискретных каналов амплитудного затухания и дефазировки (из ЛР9) на шаге $\Delta t$. Как ошибка зависит от $\Delta t$?
+
+*Постановка:* $\gamma_1 = 0{,}3$, $\gamma_\varphi = 0{,}2$, $\omega = 2$, время $t = 2$, $\Delta t = 2/n$ при $n = 10\ldots160$; ошибка — расстояние следа до точного (с жёсткими допусками `options={"atol": 1e-12, "rtol": 1e-10}`) решения `mesolve`.
+
+- (а) **Без накачки** ($H = -\frac\omega2Z$): шаг — унитарная эволюция за $\Delta t$, затем $\mathcal A_\gamma$ и $\mathcal D_p$. Параметры $\gamma(\Delta t)$, $p(\Delta t)$ выведите сами из (3.8) лекции II.2.
+- (б) **С резонансной накачкой** ($H = -\frac\omega2Z + 0{,}7X$): расщепление Ли («сначала $e^{-iH\Delta t}$, потом каналы») и симметричное расщепление Стрэнга ($e^{-iH\Delta t/2}$ — каналы — $e^{-iH\Delta t/2}$). Найдите наклоны ошибки в log-log масштабе.
+
+```{python}
+g1_3, gphi_3, w_3, t_3 = 0.3, 0.2, 2.0, 2.0
+c_ops3 = [sqrt(g1_3) * qSM, sqrt(gphi_3 / 2) * qZ]
+H_free = -w_3 / 2 * qZ
+H_drive = H_free + 0.7 * qX
+ns = np.array([10, 20, 40, 80, 160])
+dts = t_3 / ns
+rho0_3 = 0.5 * np.array([[1, 1], [1, 1]], complex)       # |+⟩⟨+|: есть и населённости, и когерентность
+
+
+def kraus_step(rho, dt):
+    """Один шаг каналов: A_γ(Δt), затем D_p(Δt) (NumPy-матрица → NumPy-матрица)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# err_free[i] — ошибка (а) при dts[i]; err_lie[i], err_strang[i] — ошибки (б)
+# ВАШ КОД
+raise NotImplementedError
+
+sl = lambda e: np.polyfit(np.log(dts), np.log(e), 1)[0]
+fig, ax = plt.subplots(figsize=(6, 3.9))
+ax.loglog(dts, err_lie, "o-", label=f"накачка, Ли: наклон {sl(err_lie):.2f}")
+ax.loglog(dts, err_strang, "s--", label=f"накачка, Стрэнг: наклон {sl(err_strang):.2f}")
+ax.loglog(dts, np.maximum(err_free, 1e-16), "^:", label="без накачки")
+ax.set_xticks(dts, [f"{d:g}".replace(".", ",") for d in dts])
+ax.minorticks_off()
+ax.set_xlabel("шаг $\\Delta t$")
+ax.set_ylabel("расстояние следа до mesolve")
+ax.legend(fontsize=8, loc="center right")
+plt.tight_layout()
+plt.show()
+fmt = {"float_kind": lambda v: f"{v:.2e}"}
+print("без накачки:", np.array2string(err_free, formatter=fmt), "\nЛи:", np.array2string(err_lie, formatter=fmt),
+      "\nСтрэнг:", np.array2string(err_strang, formatter=fmt))
+```
+
+```{python}
+# каналы на одном шаге должны давать точное решение без гамильтониана (тест функции kraus_step)
+for dt in (0.05, 0.7):
+    r = random_state()
+    ex = qt.mesolve(0 * qZ, qt.Qobj(r), [0, dt], c_ops3, options={"atol": 1e-12, "rtol": 1e-10}).states[-1]
+    assert trace_dist(kraus_step(r, dt), ex) < 1e-8, "параметры γ(Δt), p(Δt) должны быть точными, а не первого порядка"
+assert len(err_free) == len(err_lie) == len(err_strang) == len(dts)
+assert np.all(err_free < 1e-7), "без накачки части генератора коммутируют — ошибка не должна зависеть от Δt"
+assert abs(sl(err_lie) - 1) < 0.15 and abs(sl(err_strang) - 2) < 0.15, (sl(err_lie), sl(err_strang))
+assert np.all(err_strang < err_lie)
+print(f"✓ задание 3: без накачки ошибка ≤ {err_free.max():.0e} при любом Δt; с накачкой Ли ∝ Δt^{sl(err_lie):.2f}, "
+      f"Стрэнг ∝ Δt^{sl(err_strang):.2f}")
+```
+
+## Задание 4. Раби с затуханием
+
+Резонансная накачка; затухающие осцилляции и стационарное состояние. Сравните со стационарным решением уравнений Блоха.
+
+*Постановка:* $H = \frac\Omega2X$ (вращающаяся система, резонанс), $T_1 = 50$, $T_\varphi = 60$ мкс ($T_2 = 37{,}5$ мкс), старт из $\lvert0\rangle$. (а) Осцилляции $P_1(t)$ при $\Omega = 0{,}5$ рад/мкс на $[0, 400]$ мкс. (б) Стационарное состояние (`qt.steadystate`) при $\Omega$ от $10^{-3}$ до 3 рад/мкс: компоненты $y_{\text{ss}}$, $z_{\text{ss}}$ вектора Блоха против (4.3) лекции II.2.
+
+```{python}
+t4 = np.linspace(0, 400, 801)
+Oms = np.logspace(-3, 0.5, 15)
+# P1_rabi[k] — P_1(t4[k]) при Ω = 0,5;
+# y_ss[i], z_ss[i] — стационарные компоненты вектора Блоха (Tr ρY, Tr ρZ) при Oms[i]
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.7))
+ax[0].plot(t4, P1_rabi, lw=1, label="$\\Omega = 0{,}5$ рад/мкс")
+ax[0].axhline((1 - 1 / (1 + 0.25 * T1 * T2_th)) / 2, color="k", ls="--", lw=1, label="$P_1$ из (4.3)")
+ax[0].set_xlabel("$t$, мкс")
+ax[0].set_ylabel("$P_1$")
+ax[0].legend(fontsize=8, loc="upper right")
+Of = np.logspace(-3, 0.5, 200)
+ax[1].semilogx(Of, 1 / (1 + Of**2 * T1 * T2_th), "C0", lw=1)
+ax[1].semilogx(Oms, z_ss, "o", color="C0", label="$z_{\\mathrm{ss}}$")
+ax[1].semilogx(Of, -Of * T2_th / (1 + Of**2 * T1 * T2_th), "C1", lw=1)
+ax[1].semilogx(Oms, y_ss, "s", color="C1", label="$y_{\\mathrm{ss}}$")
+ax[1].semilogx(Of, (1 - 1 / (1 + Of**2 * T1 * T2_th)) / 2, "C2", lw=1)
+ax[1].semilogx(Oms, (1 - z_ss) / 2, "^", color="C2", label="$P_1 = (1 - z_{\\mathrm{ss}})/2$")
+ax[1].set_xlabel("$\\Omega$, рад/мкс")
+ax[1].set_title("точки — steadystate, линии — (4.3)", fontsize=10)
+ax[1].legend(fontsize=8, loc="center left")
+plt.tight_layout()
+plt.show()
+print(f"Ω = 0,5: max P_1 = {P1_rabi.max():.4f}, P_1(400 мкс) = {P1_rabi[-1]:.4f}")
+```
+
+```{python}
+den = 1 + Oms**2 * T1 * T2_th
+assert len(P1_rabi) == len(t4) and len(y_ss) == len(z_ss) == len(Oms)
+assert np.allclose(z_ss, 1 / den, atol=1e-6), "z_ss = 1/(1 + Ω²T1T2)"
+assert np.allclose(np.abs(y_ss), Oms * T2_th / den, atol=1e-6), "|y_ss| = ΩT2/(1 + Ω²T1T2)"
+assert abs(P1_rabi.max() - 0.9273) < 2e-3 and abs(P1_rabi[-1] - 0.4989) < 2e-3
+assert np.all((1 - z_ss) / 2 <= 0.5 + 1e-9), "насыщение: P_1 ≤ 1/2"
+print(f"✓ задание 4: стационарные y, z совпадают с (4.3) при {len(Oms)} значениях Ω; max P_1 = {P1_rabi.max():.4f}, "
+      f"P_1 → {P1_rabi[-1]:.4f}; P_1 ≤ 1/2 (насыщение)")
+```
+
+## Задание 5. Немарковость
+
+Кубит связан с затухающей модой резонатора: модель Джейнса–Каммингса, скорость потерь резонатора $\kappa$.
+
+- Режим слабой связи ($g\ll\kappa$): экспоненциальный распад с эффективной скоростью $\approx4g^2/\kappa$ (эффект Парселла).
+- Режим сильной связи ($g\gg\kappa$): осцилляции заселённости (возрождения).
+- Мера Бройера–Лайне–Пиило: расстояние следа между эволюциями двух начальных состояний. Покажите, что оно немонотонно в сильной связи.
+- Обязательно проверьте сходимость по числу уровней Фока.
+
+*Постановка* (лекция II.2, §5.1): $H = g(\sigma_+a + \sigma_-a^\dagger)$ на резонансе, $L = \sqrt\kappa\,a$; кубит — первый множитель `qt.tensor`. Слабая связь: $g = 0{,}05$, $\kappa = 2$, $t\in[0, 1200]$; сильная: $g = 1$, $\kappa = 0{,}2$, $t\in[0, 20]$. Пара начальных состояний для меры БЛП — $\lvert1\rangle$ и $\lvert0\rangle$ (резонатор в вакууме); «сумма возрастаний» $D(t)$ — дискретный вариант интеграла (5.1) для этой пары. Сходимость по Фоку: (а) резонатор в вакууме; (б) резонатор в тепловом состоянии с $\bar n = 0{,}5$ (`qt.thermal_dm`), сильная связь, кубит в $\lvert1\rangle$ — максимальное отличие $P_1(t)$ от расчёта с $N = 24$ уровнями.
+
+```{python}
+def jc_model(g, kappa, N):
+    """Гамильтониан и операторы скачков для кубита ⊗ резонатора (N уровней Фока)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def qubit_states(g, kappa, N, rho_q, rho_c, tlist):
+    """Приведённые состояния кубита (список Qobj 2×2) для начального состояния rho_q ⊗ rho_c."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+tw = np.linspace(0, 1200, 121)
+ts5 = np.linspace(0, 20, 2001)
+Ns = [2, 3, 5, 8, 12, 16]
+# P1_weak[k] — P_1(tw[k]) при слабой связи (старт |1⟩, вакуум), rate_weak — подогнанная скорость распада;
+# P1_strong[k] — P_1(ts5[k]) при сильной связи;
+# D_strong[k], D_weak[k] — расстояние следа между эволюциями |1⟩ и |0⟩ (на ts5 и tw);
+# blp_strong, blp_weak — суммы положительных приращений D;
+# vac_dev — max |P_1| отличие расчётов с N = 2 и N = 8 для вакуумного резонатора (сильная связь);
+# conv[N] — max_t |P_1^{(N)}(t) − P_1^{(24)}(t)| для теплового резонатора n̄ = 0,5 (сильная связь)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(1, 2, figsize=(10.5, 3.7))
+ax[0].plot(ts5, D_strong, label=f"сильная связь: $g = 1$, $\\kappa = 0{{,}}2$")
+ax[0].plot(tw / 60, D_weak, "--", label="слабая связь: $g = 0{,}05$, $\\kappa = 2$ (время / 60)")
+ax[0].set_xlabel("$t$")
+ax[0].set_ylabel("$D(t)$ для пары $|1\\rangle$, $|0\\rangle$")
+ax[0].legend(fontsize=8, loc="upper right")
+ax[1].semilogy(Ns, [max(conv[N], 1e-16) for N in Ns], "o-")
+ax[1].set_xlabel("число уровней Фока $N$")
+ax[1].set_ylabel("$\\max_t|P_1^{(N)} - P_1^{(24)}|$")
+ax[1].set_title("тепловой резонатор, $\\bar n = 0{,}5$", fontsize=10)
+plt.tight_layout()
+plt.show()
+print(f"слабая связь: скорость {rate_weak:.6f}, 4g²/κ = {4 * 0.05**2 / 2:.6f}; БЛП: сильная {blp_strong:.4f}, "
+      f"слабая {blp_weak:.1e}; вакуум N = 2 против 8: {vac_dev:.1e}")
+print("сходимость по Фоку (тепловой резонатор):", {N: f"{v:.1e}" for N, v in conv.items()})
+```
+
+```{python}
+purcell = 4 * 0.05**2 / 2
+assert len(P1_weak) == len(D_weak) == len(tw) and len(P1_strong) == len(D_strong) == len(ts5)
+assert abs(rate_weak / purcell - 1) < 0.02, f"скорость распада {rate_weak:.5f} против 4g²/κ = {purcell}"
+assert np.all(np.diff(P1_weak) < 1e-9), "слабая связь: монотонный распад"
+assert np.allclose(D_strong, P1_strong, atol=1e-6), "для пары |1⟩, |0⟩ расстояние D(t) = P_1(t)"
+assert P1_strong[:200].min() < 0.01 and P1_strong[200:400].max() > 0.6, "сильная связь: возрождения заселённости"
+assert 2.2 < blp_strong < 2.31 and blp_weak < 1e-6, (blp_strong, blp_weak)
+assert vac_dev < 1e-6, "при вакуумном резонаторе возбуждение одно: двух уровней Фока достаточно"
+assert set(Ns) <= set(conv) and conv[2] > 0.01 and conv[max(Ns)] < 1e-3 and conv[max(Ns)] < conv[min(Ns)] / 100
+print(f"✓ задание 5: скорость Парселла {rate_weak:.5f} ≈ 4g²/κ; сумма возрастаний D: сильная связь {blp_strong:.3f}, "
+      f"слабая {blp_weak:.0e}; тепловой резонатор: N = 2 — ошибка {conv[2]:.2f}, N = {max(Ns)} — {conv[max(Ns)]:.0e}")
+```
+
+## Задание 6. Тепловая баня
+
+Обобщённое амплитудное затухание с температурой $T$. Стационарное состояние — распределение Больцмана. Как $T_1$ зависит от температуры?
+
+*Постановка* (лекция II.2, (3.6), (3.11)): операторы скачков $\sqrt{\gamma_0(\bar n + 1)}\,\sigma_-$ и $\sqrt{\gamma_0\bar n}\,\sigma_+$, $\bar n = 1/(e^{\omega/T} - 1)$, $k_B = \hbar = 1$; единицы $\gamma_0 = \omega = 1$. Для $T/\omega = 0{,}05\ldots5$ найдите стационарную населённость $\lvert1\rangle$ и $T_1$ (подгонка инверсии-восстановления). Покажите, что эволюция за время $t$ — канал $\mathcal A_{\gamma,p}$ с $\gamma = 1 - e^{-t/T_1}$ и больцмановским $p$. Вычислите $\bar n$ и $T_1(50\text{ мК})/T_1(0)$ для кубита на 5 ГГц.
+
+```{python}
+g0, w6 = 1.0, 1.0
+Ts = np.array([0.05, 0.2, 0.5, 1.0, 2.0, 5.0])
+t6 = np.linspace(0, 6, 61)
+# p1_ss[i] — стационарная населённость |1⟩ при Ts[i]; T1_T[i] — T1 из подгонки P_1(t) (старт |1⟩);
+# gad_err — max по 5 случайным ρ расстояния следа между mesolve за t = 0,7 при T = 0,5 и A_{γ,p}(ρ);
+# nbar_50mK, ratio_50mK — n̄ и T1(50 мК)/T1(0) для кубита на 5 ГГц
+# ВАШ КОД
+raise NotImplementedError
+
+boltz = np.exp(-w6 / Ts) / (1 + np.exp(-w6 / Ts))
+Tf = np.logspace(-1.5, 0.8, 200)
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.6))
+ax[0].semilogx(Tf, np.exp(-w6 / Tf) / (1 + np.exp(-w6 / Tf)), "k", lw=1, label="Больцман")
+ax[0].semilogx(Ts, p1_ss, "o", label="steadystate")
+ax[0].set_xlabel("$T/\\omega$")
+ax[0].set_ylabel("стационарная $P_1$")
+ax[0].legend(fontsize=8, loc="upper left")
+ax[1].semilogx(Tf, np.tanh(w6 / (2 * Tf)), "k", lw=1, label="$\\gamma_0T_1 = \\tanh(\\omega/2T)$")
+ax[1].semilogx(Ts, g0 * T1_T, "s", label="подгонка")
+ax[1].set_xlabel("$T/\\omega$")
+ax[1].set_ylabel("$\\gamma_0T_1$")
+ax[1].legend(fontsize=8, loc="lower left")
+plt.tight_layout()
+plt.show()
+print("T/ω:", Ts, "\nγ0·T1:", np.round(g0 * T1_T, 4))
+print(f"5 ГГц, 50 мК: n̄ = {nbar_50mK:.4f}, T1(50 мК)/T1(0) = {ratio_50mK:.4f}; A_γ,p против mesolve: {gad_err:.1e}")
+```
+
+```{python}
+assert len(p1_ss) == len(T1_T) == len(Ts)
+assert np.allclose(p1_ss, boltz, atol=1e-6), "стационарное состояние — распределение Больцмана"
+assert np.allclose(g0 * T1_T, np.tanh(w6 / (2 * Ts)), rtol=1e-3), "1/T1 = γ0 (2n̄ + 1) = γ0 cth(ω/2T)"
+assert np.all(np.diff(T1_T) < 0), "T1 убывает с ростом температуры"
+assert gad_err < 1e-6, "эволюция за t — канал A_{γ,p} с γ = 1 − e^{−t/T1}, p — больцмановская населённость |0⟩"
+assert abs(nbar_50mK - 0.0083) < 2e-4 and abs(ratio_50mK - 0.9837) < 2e-4
+print(f"✓ задание 6: стационарное = Больцман, γ0·T1 = tanh(ω/2T) при {len(Ts)} температурах; канал A_γ,p (ошибка {gad_err:.0e}); "
+      f"5 ГГц при 50 мК: n̄ = {nbar_50mK:.4f}, T1/T1(0) = {ratio_50mK:.4f}")
+```
+
+## Дополнительное задание (*)
+
+Метод квантовых траекторий (`mcsolve`) против `mesolve`: сходимость по числу траекторий, время счёта. Нарисуйте несколько отдельных траекторий с квантовыми скачками.
+
+*Постановка:* накачка $H = \frac\Omega2X$, $\Omega = 1$, спонтанный распад $\sqrt{0{,}1}\,\sigma_-$, старт из $\lvert0\rangle$, $t\in[0, 30]$. Ошибка — среднеквадратичное по времени отклонение $\langle P_1\rangle$ от `mesolve`; зерно передавайте в `mcsolve(..., seeds=new_seed())`. Отдельные траектории — `options={"keep_runs_results": True}`, поле `runs_expect`; времена скачков — `col_times`.
+
+```{python}
+H_mc = 0.5 * qX
+c_mc = [sqrt(0.1) * qSM]
+t_mc = np.linspace(0, 30, 151)
+ntrajs = np.array([20, 80, 320, 1280])
+# err_mc[i] — RMS по времени отклонения ⟨P_1⟩ из mcsolve (ntrajs[i] траекторий) от mesolve,
+#             усреднённое (в квадрате) по 3 независимым запускам — так наклон устойчивее;
+# time_mc[i] — время одного запуска, time_me — время mesolve;
+# traj[j] — P_1(t) отдельных траекторий (3 штуки), jumps[j] — времена скачков в них
+# ВАШ КОД
+raise NotImplementedError
+
+slope_mc = np.polyfit(np.log(ntrajs), np.log(err_mc), 1)[0]
+fig, ax = plt.subplots(1, 2, figsize=(10.5, 3.6))
+for j, (tr, mk) in enumerate(zip(traj, "o^s")):
+    ax[0].plot(t_mc, tr + 1.25 * j, lw=1, color=f"C{j}", label=f"траектория {j + 1}: скачков {len(jumps[j])}")
+    ax[0].plot(jumps[j], [1.25 * j] * len(jumps[j]), mk, color=f"C{j}", ms=7, mfc="none")
+    ax[0].plot(t_mc, p_me + 1.25 * j, "k--", lw=0.8, label="mesolve" if j == 0 else None)
+ax[0].set_xlabel("$t$")
+ax[0].set_ylabel("$P_1$ (траектории сдвинуты на 1,25)")
+ax[0].set_yticks([])
+ax[0].legend(fontsize=7, loc="upper center", ncol=4, bbox_to_anchor=(0.5, 1.13))
+ax[0].set_ylim(-0.1, 3.6)
+ax[1].loglog(ntrajs, err_mc, "o-", label=f"mcsolve: наклон {slope_mc:.2f}")
+ax[1].loglog(ntrajs, err_mc[0] * np.sqrt(ntrajs[0] / ntrajs), "k:", label="$\\propto N_{\\mathrm{traj}}^{-1/2}$")
+ax[1].set_xlabel("число траекторий")
+ax[1].set_ylabel("RMS-отклонение от mesolve")
+ax[1].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print("время mcsolve, с:", np.round(time_mc, 2), f"; mesolve: {time_me * 1e3:.1f} мс")
+```
+
+```{python}
+assert len(err_mc) == len(ntrajs) == len(time_mc) and len(traj) >= 3 and len(jumps) == len(traj)
+assert abs(slope_mc + 0.5) < 0.25, f"ошибка Монте-Карло ∝ N^(-1/2), наклон {slope_mc:.2f}"
+assert err_mc[-1] < 0.03
+for tr, jt in zip(traj, jumps):
+    for tj in jt:                                       # после скачка σ₋ траектория в |0⟩
+        k = np.searchsorted(t_mc, tj)
+        if k < len(t_mc):
+            assert tr[k] < 0.05 + 0.5 * (t_mc[k] - tj) ** 2, "после скачка σ₋ кубит должен оказаться в |0⟩"
+assert sum(len(j) for j in jumps) >= 1
+print(f"✓ дополнительное задание: ошибка mcsolve ∝ N^{slope_mc:.2f}, при {ntrajs[-1]} траекториях {err_mc[-1]:.3f}; "
+      f"скачков в 3 траекториях: {[len(j) for j in jumps]}")
+```
+
+## Контрольные вопросы
+
+1. В каких приближениях выводится уравнение Линдблада? Когда они нарушаются в сверхпроводящих кубитах?
+2. Почему спин-эхо восстанавливает $T_2$, но не $T_1$?
+3. Чем мера немарковости отличается от «просто неэкспоненциального затухания»?
+4. Почему в QuTiP нужно проверять сходимость по размерности пространства Фока?
