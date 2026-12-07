@@ -130,6 +130,8 @@ website:
             href: Лабораторные/ЛР10_Открытые_системы/лабораторная.qmd
           - text: "ЛР11. Томография и RB"
             href: Лабораторные/ЛР11_Томография_и_RB/лабораторная.qmd
+          - text: "ЛР12. Error mitigation"
+            href: Лабораторные/ЛР12_Error_mitigation/лабораторная.qmd
 
 filters:
   - path: filters/lecture.lua

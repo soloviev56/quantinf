@@ -1,0 +1,667 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР12_Error_mitigation/решение.qmd, затем `labs.py build`.
+title: "ЛР12. Error mitigation: считывание, ZNE, PEC, CDR"
+jupyter: python3
+---
+
+**Лекция:** [II.4](../../Лекции/Часть_II/II.04_Error_mitigation/лекция.qmd). **Стек:** Qiskit, Aer, Mitiq.
+
+**Цель:** применить основные методы error mitigation к одной задаче; количественно сравнить смещение, дисперсию и стоимость; увидеть, как каждый метод ломается при неверных предположениях. Работа прямо готовит к теме ВКР «Адаптивное подавление ошибок».
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции подавления ошибок (обращение считывания, фолдинг, экстраполяции, квазивероятности, CDR) после проверки перенесите в `qlib` (например, `qlib/mitigation.py`), а проверки — в `tests/` (см. общие положения практикума). Вспомогательные функции в ячейке подготовки (запуск схем на Aer, оценка $\langle Z\dots Z\rangle$ по счётам, гамильтониан H₂ из ЛР8) можно заменить своими из `qlib`.
+
+**Соглашения.** Порядок кубитов — как в Qiskit: кубит 0 — младший (правый) бит строки исхода, индекс вектора вероятностей — `int(ключ, 2)`. Кубиты в формулах нумеруются с 1, как в лекции: наблюдаемая $O = Z_2Z_3$ — это `SparsePauliOp("IZZI")` (кубиты Qiskit 1 и 2). Время в моделях шума — в наносекундах. Деполяризация $\Delta_p(\rho) = (1 - p)\rho + p\,I/2$ — как в лекции II.4 и в `depolarizing_error(p, 1)`; в Mitiq параметр локальной деполяризации — вероятность паули-ошибки $\varepsilon = \frac34p$.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите экстраполяцию Ричардсона для коэффициентов растяжения 1, 3, 5;
+- покажите, что дисперсия оценки PEC растёт как $\gamma^2$, где $\gamma$ — сумма модулей квазивероятностей.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+from math import pi, sqrt
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.linalg import expm
+from qiskit import QuantumCircuit
+from qiskit.quantum_info import DensityMatrix, Kraus, Operator, SparsePauliOp, Statevector, SuperOp
+from qiskit_aer import AerSimulator
+from qiskit_aer.noise import NoiseModel, ReadoutError, depolarizing_error, pauli_error, thermal_relaxation_error
+import cirq
+import mitiq
+from mitiq import Executor
+from mitiq.interface import convert_to_mitiq
+from mitiq.pec import execute_with_pec
+from mitiq.pec.representations.depolarizing import represent_operation_with_local_depolarizing_noise
+from mitiq.zne.inference import ExpFactory, LinearFactory, RichardsonFactory
+from mitiq.zne.scaling import fold_global as mitiq_fold_global
+
+rng = np.random.default_rng(2026)
+
+
+def new_seed():
+    """Зерно для Aer из общего генератора: передавайте в run(..., seed_simulator=new_seed())."""
+    return int(rng.integers(2**31))
+
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+PAULIS = [I2, X, Y, Z]
+
+OBS = SparsePauliOp("IZZI")                  # O = Z_2 Z_3 (кубиты Qiskit 1 и 2)
+DEPTHS = [1, 2, 4, 6, 8, 10]                  # глубины для заданий 3–7
+
+
+def run_expval(circuits, noise_model=None, obs=OBS):
+    """Точные (без выборки) ⟨obs⟩ после схем: Aer, матрица плотности; ошибки считывания не учитываются."""
+    circs = []
+    for qc in circuits:
+        c = qc.copy()
+        c.save_expectation_value(obs, list(range(qc.num_qubits)))
+        circs.append(c)
+    sim = AerSimulator(method="density_matrix", noise_model=noise_model)
+    res = sim.run(circs, seed_simulator=new_seed()).result()
+    return np.array([float(np.real(res.data(i)["expectation_value"])) for i in range(len(circs))])
+
+
+def run_counts(circuits, noise_model=None, shots=1000):
+    """Счёты при измерении всех кубитов (ошибки считывания из модели учитываются)."""
+    circs = [qc.measure_all(inplace=False) for qc in circuits]
+    sim = AerSimulator(method="density_matrix", noise_model=noise_model)
+    res = sim.run(circs, shots=shots, seed_simulator=new_seed()).result()
+    return [res.get_counts(i) for i in range(len(circs))]
+
+
+def zz_from_counts(counts, qubits=(1, 2)):
+    """Оценка ⟨Π_{q ∈ qubits} Z_q⟩ по счётам (ключ Qiskit: кубит 0 — правый бит)."""
+    tot = sum(counts.values())
+    s = 0
+    for key, c in counts.items():
+        bits = key.replace(" ", "")[::-1]
+        s += c * (-1) ** sum(int(bits[q]) for q in qubits)
+    return s / tot
+
+
+# Гамильтониан H₂ (STO-3G, R = 0,7414 Å, Жордан–Вигнер) из ЛР8 — для дополнительного задания;
+# строки — в порядке Qiskit (правый символ — кубит 0 = спин-орбиталь 0 в PennyLane)
+H2_OP = SparsePauliOp.from_list([
+    ("IIII", -0.09886398), ("IIIZ", 0.17119775), ("IIZI", 0.17119775), ("IIZZ", 0.16862219),
+    ("IZII", -0.22278593), ("IZIZ", 0.12054482), ("IZZI", 0.16586702), ("YXXY", 0.0453222),
+    ("XXYY", -0.0453222), ("YYXX", -0.0453222), ("XYYX", 0.0453222), ("ZIII", -0.22278593),
+    ("ZIIZ", 0.16586702), ("ZIZI", 0.12054482), ("ZZII", 0.17434844)])
+```
+
+## Задание 1. Задача-бенчмарк
+
+TFIM на 4–6 кубитах, $d = 1\ldots10$ шагов Троттера (из ЛР8).
+
+- Наблюдаемая — энергия или $\langle Z_iZ_{i+1}\rangle$.
+- Точное значение — из моделирования вектора состояний.
+- Шум — модель Aer: деполяризующий шум на гейтах + тепловая релаксация + ошибки считывания.
+
+*Постановка* (как в лекции II.4, §0): $H = -J\sum Z_iZ_{i+1} - h\sum X_i$, $n = 4$, $J = h = 1$, $t = 1$, из $\lvert0000\rangle$; шаг Троттера 1-го порядка — для каждой пары $(q, q+1)$ гейты `cx(q, q+1)`, `rz(-2J·dt, q+1)`, `cx(q, q+1)`, затем `rx(-2h·dt, q)` на всех кубитах (13 гейтов, из них 6 CNOT). Наблюдаемая $O = Z_2Z_3$. Модель шума: после `rz` и `rx` — `depolarizing_error(p1, 1)` с $p_1 = 0{,}002$, затем `thermal_relaxation_error(T1, T2, tg)`; после `cx` — деполяризация $p_2 = 0{,}01$ на **каждом** кубите (`depolarizing_error(p2, 1).tensor(depolarizing_error(p2, 1))`, не двухкубитная деполяризация), затем релаксация обоих кубитов. $T_1 = 50$ мкс, $T_2 = 2T_1$ (чистое амплитудное затухание), время любого гейта $t_g = 150$ нс: $\gamma = 1 - e^{-t_g/T_1}\approx0{,}003$. Считывание: $P(1\mid0) = e_0 = 0{,}02$, $P(0\mid1) = e_1 = 0{,}05$ (`ReadoutError`). Цель mitigation — значение **идеальной схемы**, а не точной динамики: ошибку Троттера mitigation не исправляет. Значение с учётом считывания оцените по $10^5$ запусков (`run_counts`, `zz_from_counts`).
+
+```{python}
+def trotter_circuit(d, n=4, J=1.0, h=1.0, t=1.0):
+    """d шагов формулы Троттера 1-го порядка для TFIM (без измерений)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def make_noise_model(p1=0.002, p2=0.01, t1=50e3, t2=100e3, tg=150.0, e0=0.0, e1=0.0, one_qubit_gates=("rz", "rx", "ry")):
+    """Модель шума Aer (см. постановку). t1=None — без релаксации; e0 = e1 = 0 — без ошибок считывания."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+NOISE_G = make_noise_model()                     # шум гейтов (деполяризация + релаксация)
+NOISE_RO = make_noise_model(e0=0.02, e1=0.05)    # то же + ошибки считывания
+D_ALL = list(range(1, 11))
+# ideal[d] — ⟨O⟩ идеальной схемы (Statevector); noisy[d] — точное ⟨O⟩ при NOISE_G (run_expval);
+# noisy_ro[d] — оценка ⟨O⟩ при NOISE_RO по 10^5 запусков
+# ВАШ КОД
+raise NotImplementedError
+
+H_tfim = SparsePauliOp.from_sparse_list([("ZZ", [q, q + 1], -1.0) for q in range(3)] + [("X", [q], -1.0) for q in range(4)], 4)
+exact_dyn = Statevector(expm(-1j * H_tfim.to_matrix()) @ np.eye(16)[:, 0]).expectation_value(OBS).real
+fig, ax = plt.subplots(figsize=(6.4, 3.7))
+ax.plot(D_ALL, [ideal[d] for d in D_ALL], "o-", label="идеальная схема")
+ax.plot(D_ALL, [noisy[d] for d in D_ALL], "s--", label="шум гейтов")
+ax.plot(D_ALL, [noisy_ro[d] for d in D_ALL], "^:", label="шум гейтов + считывание")
+ax.axhline(exact_dyn, color="gray", lw=1, label="точная динамика")
+ax.set_xlabel("число шагов Троттера $d$")
+ax.set_ylabel("$\\langle Z_2Z_3\\rangle$")
+ax.legend(fontsize=8, loc="lower right")
+plt.tight_layout()
+plt.show()
+for d in (1, 2, 4, 6, 8, 10):
+    print(f"d = {d:2d}: идеал {ideal[d]:.4f}, шум гейтов {noisy[d]:.4f}, + считывание {noisy_ro[d]:.4f}")
+print(f"точная динамика: {exact_dyn:.4f}")
+```
+
+**Проверка задания 1.** Шаг схемы — $e^{-iH_x\,dt}e^{-iH_{zz}\,dt}$; значения идеальной и зашумлённой схем — как в таблице §0 лекции II.4 (модель шума та же, $\gamma = 1 - e^{-0{,}003}$ вместо $0{,}003$ сдвигает числа меньше чем на $10^{-4}$).
+
+```{python}
+qc1 = trotter_circuit(1)
+assert qc1.count_ops().get("cx", 0) == 6 and len(qc1.data) == 13, qc1.count_ops()
+Hzz = SparsePauliOp.from_sparse_list([("ZZ", [q, q + 1], -1.0) for q in range(3)], 4).to_matrix()
+U_ref = expm(-1j * (H_tfim.to_matrix() - Hzz)) @ expm(-1j * Hzz)
+U1 = Operator(qc1).data
+assert abs(abs(np.trace(U_ref.conj().T @ U1)) - 16) < 1e-8, "шаг схемы не равен e^{-iH_x dt} e^{-iH_zz dt}"
+ref_ideal = {1: 0.1732, 2: 0.4036, 4: 0.4306, 6: 0.4355, 8: 0.4372, 10: 0.4380}
+ref_noisy = {1: 0.1553, 2: 0.3404, 4: 0.3180, 6: 0.2796, 8: 0.2450, 10: 0.2155}
+ref_ro = {1: 0.1135, 2: 0.3070, 4: 0.2894, 6: 0.2556, 8: 0.2249, 10: 0.1988}
+for d in ref_ideal:
+    assert abs(ideal[d] - ref_ideal[d]) < 1e-4, f"идеальная схема, d = {d}: {ideal[d]:.4f}"
+    assert abs(noisy[d] - ref_noisy[d]) < 1e-3, f"шум гейтов, d = {d}: {noisy[d]:.4f} — проверьте модель шума"
+    assert abs(noisy_ro[d] - ref_ro[d]) < 0.015, f"считывание, d = {d}: {noisy_ro[d]:.4f}"
+print(f"✓ задание 1: шаг Троттера верен; d = 6: идеал {ideal[6]:.4f}, шум {noisy[6]:.4f}, + считывание {noisy_ro[6]:.4f}")
+```
+
+## Задание 2. Подавление ошибок считывания
+
+Собственная реализация через обращение матрицы ошибок (тензорная модель). Сравните с наивным обращением полной матрицы при 6 кубитах.
+
+*Постановка* (лекция II.4, §1): 6 кубитов, только ошибки считывания — свои $e_0^{(q)}\in[0{,}01; 0{,}03]$, $e_1^{(q)}\in[0{,}03; 0{,}06]$ на каждом кубите (модель задана ниже). Основная схема — идеальная `trotter_circuit(4, n=6)`, $10^5$ запусков; наблюдаемые — $Z_iZ_{i+1}$ ($i = 1\ldots5$) и $Z^{\otimes6}$. Калибровка по $10^4$ запусков на схему: **полная матрица** — 64 схемы $\lvert x\rangle$, **тензорная** — 2 схемы ($\lvert0\dots0\rangle$ и $\lvert1\dots1\rangle$), $A_q = \begin{pmatrix}1 - a_q&b_q\\a_q&1 - b_q\end{pmatrix}$, где $a_q$ — доля единиц в бите $q$ при $\lvert0\dots0\rangle$, $b_q$ — доля нулей при $\lvert1\dots1\rangle$. Повторите калибровку и измерение 10 раз; сравните среднеквадратичную ошибку оценок. Внимание к порядку: $A = A_5\otimes\dots\otimes A_0$ в индексах Qiskit.
+
+```{python}
+n6, shots_cal, shots_main, n_rep = 6, 10_000, 100_000, 10
+e0s, e1s = rng.uniform(0.01, 0.03, n6), rng.uniform(0.03, 0.06, n6)
+RO6 = NoiseModel()
+for q in range(n6):
+    RO6.add_readout_error(ReadoutError([[1 - e0s[q], e0s[q]], [e1s[q], 1 - e1s[q]]]), [q])
+qc6 = trotter_circuit(4, n=n6)
+OBS6 = [(i, i + 1) for i in range(n6 - 1)] + [tuple(range(n6))]          # кубиты Qiskit каждой наблюдаемой
+sv6 = Statevector(qc6)
+exact6 = np.array([sv6.expectation_value(SparsePauliOp.from_sparse_list([("Z" * len(o), list(o), 1.0)], n6)).real
+                   for o in OBS6])
+
+
+def counts_to_probs(counts, n):
+    """Вектор частот длины 2^n, индекс — int(ключ, 2)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def tensor_calibration(counts0, counts1, n):
+    """Список матриц A_q (q = 0 … n−1) по счётам схем |0…0> и |1…1>."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def tensor_matrix(As):
+    """Полная матрица 2^n × 2^n тензорной модели в индексах Qiskit."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def full_calibration(counts_list, n):
+    """Полная матрица: столбец x — частоты при приготовлении |x> (counts_list[x])."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def mitigated_expvals(p_meas, A, obs_list, n):
+    """⟨Π Z⟩ для наблюдаемых obs_list по p̂ = A^{-1} p_изм."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# err[m] — массив (n_rep, len(OBS6)) ошибок оценок (оценка − exact6) для m = "raw", "full", "tensor";
+# As_last — матрицы A_q последней тензорной калибровки
+# ВАШ КОД
+raise NotImplementedError
+
+rmse6 = {m: np.sqrt(np.mean(v**2, axis=0)) for m, v in err.items()}
+labels = [f"$Z_{a + 1}Z_{b + 1}$" for a, b in OBS6[:-1]] + ["$Z^{\\otimes6}$"]
+fig, ax = plt.subplots(figsize=(6.4, 3.6))
+xx = np.arange(len(OBS6))
+for k, (m, lab, mk) in enumerate([("raw", "без обращения", "o"), ("full", "полная матрица (64 схемы)", "s"),
+                                  ("tensor", "тензорная модель (2 схемы)", "^")]):
+    ax.semilogy(xx + 0.1 * (k - 1), rmse6[m], mk, ms=7, label=lab)
+ax.set_xticks(xx, labels)
+ax.set_ylabel("среднеквадратичная ошибка")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for m in rmse6:
+    print(f"{m:7s}: " + ", ".join(f"{v:.4f}" for v in rmse6[m]))
+```
+
+**Проверка задания 2.** `tensor_matrix` в порядке Qiskit; калиброванные $A_q$ близки к модели; обе калибровки уменьшают ошибку $Z_iZ_{i+1}$ по крайней мере втрое, тензорная не хуже полной (у неё меньше параметров, оцениваемых по тем же $10^4$ запускам).
+
+```{python}
+A_true = [np.array([[1 - a, b], [a, 1 - b]]) for a, b in zip(e0s, e1s)]
+idx = np.arange(64)
+A_ref = np.ones((64, 64))
+for q in range(n6):
+    A_ref *= A_true[q][((idx[:, None] >> q) & 1), ((idx[None, :] >> q) & 1)]
+assert np.allclose(tensor_matrix(A_true), A_ref), "tensor_matrix: неверный порядок множителей (кубит 0 — младший бит)"
+p_test = np.abs(rng.normal(size=64)); p_test /= p_test.sum()
+assert np.allclose(mitigated_expvals(A_ref @ p_test, A_ref, OBS6, n6), mitigated_expvals(p_test, np.eye(64), OBS6, n6))
+assert max(np.abs(As_last[q] - A_true[q]).max() for q in range(n6)) < 0.008, "калибровка A_q далека от модели"
+r_raw, r_full, r_ten = (rmse6[m][:-1].max() for m in ("raw", "full", "tensor"))
+assert r_full < r_raw / 3 and r_ten < r_raw / 3, (r_raw, r_full, r_ten)
+assert r_ten < 1.5 * r_full, (r_full, r_ten)
+grow = np.prod(1 / (1 - e0s - e1s))
+print(f"✓ задание 2: ошибка Z_iZ_i+1 (макс.) без обращения {r_raw:.4f}, полная {r_full:.4f}, тензорная {r_ten:.4f}; "
+      f"Z⊗6: {rmse6['raw'][-1]:.3f} → {rmse6['tensor'][-1]:.3f} (ст. откл. растёт в {grow:.2f} раза)")
+```
+
+## Задание 3. ZNE
+
+Растяжение шума через unitary folding (коэффициенты 1, 3, 5 и 1, 2, 3); экстраполяция линейная, Ричардсона и экспоненциальная.
+
+- Смещение и стандартное отклонение (бутстрэп) от глубины d.
+- Как выбор экстраполяции влияет на смещение?
+
+*Постановка* (лекция II.4, §2): глобальный фолдинг $U\to U(U^\dagger U)^k$; для нечётного $\lambda$ это $k = (\lambda - 1)/2$, для промежуточных — дополнительно сворачиваются последние $s$ гейтов: $U(U^\dagger U)^kL^\dagger L$, где $L$ — последние $s\approx n_g(\lambda - 1 - 2k)/2$ гейтов (так делает `mitiq.zne.scaling.fold_global`, сверьтесь с ним). Шум — `NOISE_G` (ошибки считывания подавляются отдельно, задание 2). Экстраполяции — свои: линейная МНК, Ричардсон (2.2), экспоненциальная $a\,e^{-c\lambda}$ (лог-линейная подгонка, асимптота 0); сверьте со статическими методами `LinearFactory.extrapolate`, `RichardsonFactory.extrapolate`, `ExpFactory.extrapolate(..., asymptote=0)` (Mitiq взвешивает лог-подгонку весами $\sqrt{\lvert y\rvert}$, поэтому на зашумлённых данных экспоненциальные оценки немного различаются). Смещение — по точным значениям $\langle O\rangle_\lambda$ (`run_expval`); статистика — $10^4$ запусков на точку: число исходов с чётностью $+1$ моделируйте как `rng.binomial(N, (1 + v)/2)`, стандартное отклонение — параметрический бутстрэп (500 повторов).
+
+```{python}
+def fold_global(qc, scale):
+    """Глобальный фолдинг с коэффициентом scale ≥ 1 (дробный — сворачиванием последних гейтов)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def richardson_coeffs(lams):
+    """Коэффициенты γ_i (2.2)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def extrapolate(lams, vals, kind):
+    """Оценка при λ = 0: kind = "lin" | "rich" | "exp"."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+SCALES = {"135": [1, 3, 5], "123": [1, 2, 3]}
+KINDS = ("lin", "rich", "exp")
+SH, NBOOT = 10_000, 500
+# zvals[(sch, d)] — точные ⟨O⟩_λ для λ из SCALES[sch]; zne_est[sch][kind], zne_sd[sch][kind] — массивы по DEPTHS:
+# экстраполяция точных значений и бутстрэп-стандартное отклонение оценки по SH запусков на точку;
+# raw_sd — массив ст. откл. оценки без mitigation (SH запусков, λ = 1)
+# ВАШ КОД
+raise NotImplementedError
+
+ideal_D = np.array([ideal[d] for d in DEPTHS])
+noisy_D = np.array([noisy[d] for d in DEPTHS])
+fig, axs = plt.subplots(1, 2, figsize=(10, 3.8), sharey=True)
+names = {"lin": "линейная", "rich": "Ричардсон", "exp": "экспоненциальная"}
+for ax, sch in zip(axs, SCALES):
+    ax.plot(DEPTHS, np.abs(noisy_D - ideal_D), "k.-", label="без mitigation")
+    for kind, mk in zip(KINDS, "os^"):
+        ax.errorbar(DEPTHS, np.abs(zne_est[sch][kind] - ideal_D), yerr=zne_sd[sch][kind], fmt=mk + "--",
+                    capsize=3, ms=5, label=names[kind])
+    ax.set_title(f"$\\lambda = {', '.join(map(str, SCALES[sch]))}$")
+    ax.set_xlabel("$d$")
+axs[0].set_ylabel("|смещение| ± σ (бутстрэп)")
+axs[0].legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+print(" d   без mitig.  " + "  ".join(f"{names[k]:>18s}" for k in KINDS) + "   (λ = 1, 3, 5)")
+for i, d in enumerate(DEPTHS):
+    print(f"{d:2d}   {abs(noisy_D[i] - ideal_D[i]):.4f}     " + "  ".join(
+        f"{abs(zne_est['135'][k][i] - ideal_D[i]):.4f} ± {zne_sd['135'][k][i]:.3f}  " for k in KINDS))
+```
+
+**Проверка задания 3.** Фолдинг сохраняет идеальную схему, число гейтов — как у Mitiq; экстраполяции совпадают с Mitiq; значения при $d = 6$ — как в лекции (0,2796; 0,1387; 0,0866); Ричардсон снимает больше 40 % смещения при $d\ge4$, экспоненциальная экстраполяция здесь хуже Ричардсона; бутстрэп-σ Ричардсона больше σ без mitigation в 1,8–3,2 раза для $1, 3, 5$ и ещё больше для $1, 2, 3$.
+
+```{python}
+for d in (1, 4):
+    qc = trotter_circuit(d)
+    for lam in (1, 2, 3, 5, 2.5):
+        f = fold_global(qc, lam)
+        assert abs(abs(Statevector(f).inner(Statevector(qc))) - 1) < 1e-9, f"фолдинг меняет идеальную схему (λ = {lam})"
+        nm_ = len(mitiq_fold_global(qc, lam).data)
+        assert abs(len(f.data) - nm_) <= 2, f"d = {d}, λ = {lam}: {len(f.data)} гейтов, у Mitiq {nm_}"
+assert np.allclose(richardson_coeffs([1, 3, 5]), [15 / 8, -5 / 4, 3 / 8]) and np.allclose(richardson_coeffs([1, 2, 3]), [3, -3, 1])
+for lams in ([1, 3, 5], [1, 2, 3]):
+    vv = 0.6 * np.exp(-0.25 * np.array(lams)) + rng.normal(0, 0.01, 3)
+    assert np.isclose(extrapolate(lams, vv, "lin"), LinearFactory.extrapolate(lams, vv))
+    assert np.isclose(extrapolate(lams, vv, "rich"), RichardsonFactory.extrapolate(lams, vv))
+    ve = 0.6 * np.exp(-0.25 * np.array(lams))                            # точная экспонента: любая подгонка точна
+    assert np.isclose(extrapolate(lams, ve, "exp"), 0.6) and np.isclose(ExpFactory.extrapolate(lams, ve, asymptote=0.0), 0.6)
+    assert abs(extrapolate(lams, vv, "exp") - ExpFactory.extrapolate(lams, vv, asymptote=0.0)) < 0.02
+assert np.allclose(zvals[("135", 6)], [0.2796, 0.1387, 0.0866], atol=1.5e-3), zvals[("135", 6)]
+iD = [DEPTHS.index(d) for d in (4, 6, 8, 10)]
+b_raw = np.abs(noisy_D - ideal_D)[iD]
+b_rich, b_exp = (np.abs(zne_est["135"][k] - ideal_D)[iD] for k in ("rich", "exp"))
+assert np.all(b_rich < 0.6 * b_raw) and np.all(b_exp > b_rich), (b_raw, b_rich, b_exp)
+ratio = zne_sd["135"]["rich"] / raw_sd
+assert np.all((ratio > 1.8) & (ratio < 3.2)), ratio
+assert np.all(zne_sd["123"]["rich"] > zne_sd["135"]["rich"])
+print(f"✓ задание 3: d = 6: ⟨O⟩_1,3,5 = {np.round(zvals[('135', 6)], 4).tolist()}; |смещение| при d = 10: "
+      f"без mitigation {b_raw[-1]:.3f}, Ричардсон {b_rich[-1]:.3f}, экспоненциальная {b_exp[-1]:.3f}; σ_Rich/σ_raw = {ratio.min():.2f}…{ratio.max():.2f}")
+```
+
+## Задание 4. PEC
+
+Представление гейтов через локальный деполяризующий шум (`mitiq.pec`) с известным параметром.
+
+- Вычислите γ для схемы от глубины.
+- Проверьте несмещённость.
+- Найдите число запусков для заданной точности ~γ²/ε².
+
+*Постановка* (лекция II.4, §3): модель PEC — деполяризация $p_1 = 0{,}002$ после однокубитных гейтов и $p_2 = 0{,}01$ на каждом кубите после CNOT; «устройство» без релаксации — `NOISE_DEP = make_noise_model(t1=None)`. Квазивероятности (3.3), $\gamma_{\text{tot}}$ — произведение по всем местам шума. Представления Mitiq — `represent_operation_with_local_depolarizing_noise(cirq.Circuit(op), ε)` для каждой **различной** операции схемы (`convert_to_mitiq(qc)[0].all_operations()`), $\varepsilon = \frac34p$. **Точное среднее PEC** (без выборки) считайте в `qiskit.quantum_info`: после каждого гейта — истинный шум (Kraus), затем обратное отображение модели (`SuperOp` квазиканала $\sum_kq_kP_k\cdot P_k$) на том же кубите. **Выборочная PEC** — `execute_with_pec` при $d = 4$, 2000 случайных схем по **одному** запуску (исполнитель `one_shot` ниже). Число запусков для $\varepsilon = 0{,}01$ — $\gamma_{\text{tot}}^2/\varepsilon^2$.
+
+```{python}
+NOISE_DEP = make_noise_model(t1=None)
+GAD = 1 - np.exp(-150 / 50e3)                       # γ амплитудного затухания за гейт в NOISE_G
+
+
+def one_shot(circuits) -> list[float]:
+    """Исполнитель для Mitiq: один запуск каждой схемы на NOISE_DEP, результат — ±1 (чётность Z_2Z_3)."""
+    return [zz_from_counts(c) for c in run_counts(circuits, NOISE_DEP, shots=1)]
+
+
+def dep_quasi(p):
+    """(3.3): квазивероятности (q_I, q_X, q_Y, q_Z) для Δ_p^{-1}."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def gamma_total(qc, p1=0.002, p2=0.01):
+    """γ_tot = Π по местам шума Σ|q| (CNOT — два места с p2, однокубитный гейт — одно с p1)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def pec_representations(qc, p1=0.002, p2=0.01):
+    """Список OperationRepresentation Mitiq для всех различных операций схемы."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def pec_exact_mean(qc, p1=0.002, p2=0.01, gad=0.0, model_scale=1.0, obs=OBS):
+    """Точное среднее PEC: истинный шум Δ_p (+ амплитудное затухание gad) после каждого гейта на каждом его кубите,
+    затем квазиканал обратной модели с параметром p·model_scale."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# gam[i] — γ_tot при DEPTHS[i]; pec_ok[i] — точное среднее PEC при верной модели (шум NOISE_DEP);
+# pec_ad[i] — то же при неучтённом амплитудном затухании gad = GAD (шум как в NOISE_G);
+# pec_mc — массив 2000 выборочных оценок PEC (unbiased_estimators) при d = 4; shots_needed[i] = γ²/0,01²
+# ВАШ КОД
+raise NotImplementedError
+
+print(" d   γ_tot    C = γ²   без mitig.   PEC (модель верна)   + неучтённое затухание   запусков для ε = 0,01")
+noisy_dep = run_expval([trotter_circuit(d) for d in DEPTHS], NOISE_DEP)
+for i, d in enumerate(DEPTHS):
+    print(f"{d:2d}   {gam[i]:.4f}   {gam[i]**2:6.2f}   {noisy_dep[i]:.4f}       {pec_ok[i]:.6f}             {pec_ad[i]:.4f}"
+          f"                 {shots_needed[i]:.1e}")
+i4 = DEPTHS.index(4)
+print(f"выборочная PEC, d = 4: {pec_mc.mean():.4f} ± {pec_mc.std() / sqrt(len(pec_mc)):.4f} (идеал {ideal[4]:.4f}); "
+      f"ст. откл. одного значения {pec_mc.std():.3f}, γ_tot = {gam[i4]:.3f}")
+```
+
+**Проверка задания 4.** $\gamma_{\text{tot}}$ совпадает с представлениями Mitiq и с таблицей лекции (1,2232; 2,2386; 3,3494; 7,4981 при $d = 1, 4, 6, 10$); точное среднее PEC при верной модели равно идеалу; выборочная оценка — в пределах 4σ от идеала, ст. откл. одного значения $\approx\gamma_{\text{tot}}$; неучтённое затухание даёт смещение.
+
+```{python}
+for d in (1, 4):
+    qc = trotter_circuit(d)
+    reps = pec_representations(qc)
+    norms = {str(r.ideal): r.norm for r in reps}
+    g_mitiq = np.prod([norms[str(cirq.Circuit(op))] for op in convert_to_mitiq(qc)[0].all_operations()])
+    assert np.isclose(g_mitiq, gamma_total(qc), rtol=1e-9), (d, g_mitiq, gamma_total(qc))
+ref_gam = {1: 1.2232, 4: 2.2386, 6: 3.3494, 10: 7.4981}
+for d, g in ref_gam.items():
+    assert abs(gam[DEPTHS.index(d)] - g) < 2e-4, (d, gam[DEPTHS.index(d)])
+assert np.allclose(pec_ok, ideal_D, atol=1e-9), "при верной модели точное среднее PEC должно совпасть с идеалом"
+assert np.all(np.abs(pec_ad - ideal_D)[1:] > 1e-3) and np.all(np.abs(pec_ad - ideal_D) < np.abs(noisy_D - ideal_D))
+s_mc = pec_mc.std() / sqrt(len(pec_mc))
+assert len(pec_mc) == 2000 and abs(pec_mc.mean() - ideal[4]) < 4 * s_mc, (pec_mc.mean(), s_mc)
+assert abs(pec_mc.std() - gam[i4]) < 0.1 * gam[i4], (pec_mc.std(), gam[i4])
+assert np.allclose(shots_needed, gam**2 * 1e4)
+print(f"✓ задание 4: γ_tot от {gam[0]:.3f} (d = 1) до {gam[-1]:.3f} (d = 10); точная PEC = идеал "
+      f"(ошибка {np.abs(pec_ok - ideal_D).max():.1e}); выборочная при d = 4: {pec_mc.mean():.3f} ± {s_mc:.3f}, "
+      f"σ одного значения {pec_mc.std():.2f}; запусков для 0,01 при d = 10: {shots_needed[-1]:.1e}")
+```
+
+## Задание 5. CDR
+
+Обучение на почти-клиффордовых схемах той же структуры. Как точность зависит от числа обучающих схем и доли не-клиффордовых гейтов?
+
+*Постановка* (лекция II.4, §4): обучающая схема — та же схема, в которой сохранена доля `frac_keep` случайно выбранных поворотов `rz`/`rx`, а остальные углы $\theta$ заменены на одно из двух соседних кратных $\pi/2$ (верхнее — с вероятностью $(\theta - \theta_{\text{низ}})/(\pi/2)$). Идеальные значения обучающих схем — `run_expval(..., None)` (для клиффордовых схем это делается эффективно, I.9), зашумлённые — `run_expval(..., NOISE_G)`; модель $y = ax + b$ (МНК) применяется к зашумлённому значению целевой схемы. Своя реализация (`mitiq.cdr` требует схемы в наборе гейтов $\{R_z, \sqrt X, \text{CNOT}\}$ и меняет модель шума). Оценка CDR случайна (зависит от обучающего набора), поэтому таблицу по `DEPTHS` (20 схем, 10 %) стройте по 5 независимым наборам и берите среднее оценок; зависимость при $d = 6$ — 5 и 20 схем, доли 0, 10 и 30 %, среднее $\lvert\text{смещение}\rvert$ по 10 наборам.
+
+```{python}
+def clifford_training(qc, n_train, frac_keep, rng):
+    """n_train почти-клиффордовых копий схемы qc."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def cdr_estimate(qc, noise_model, n_train=20, frac_keep=0.1, rng=rng):
+    """Возвращает (оценка, a, b, xs, ys, x_target)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# cdr_res[d] — список 5 результатов cdr_estimate(trotter_circuit(d), NOISE_G) (20 схем, 10 %) для d из DEPTHS;
+# cdr_mean[d], cdr_slope[d] — средние по ним оценка и наклон a;
+# cdr_grid[(n_train, frac)] — среднее |смещение| по 10 наборам при d = 6
+# ВАШ КОД
+raise NotImplementedError
+
+est, a, b, xs, ys, xt = cdr_res[6][0]
+xf = np.linspace(min(xs.min(), xt), max(xs.max(), xt), 50)
+fig, ax = plt.subplots(figsize=(6.4, 3.7))
+ax.plot(xs, ys, "o", label="обучающие схемы")
+ax.plot(xf, a * xf + b, "-", label=f"регрессия $y = {a:.2f}x {b:+.3f}$".replace(".", "{,}"))
+ax.plot([xt], [est], "r*", ms=14, label="целевая схема: оценка CDR")
+ax.plot([xt], [ideal[6]], "kx", ms=10, mew=2, label="целевая схема: идеал")
+ax.set_xlabel("зашумлённое значение $x$")
+ax.set_ylabel("идеальное значение $y$")
+ax.set_title("CDR при $d = 6$", fontsize=10)
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(" d   идеал    без mitig.   CDR (среднее по 5 наборам, разброс)   |смещение|   наклон a")
+for d in DEPTHS:
+    sd_ = np.std([r[0] for r in cdr_res[d]])
+    print(f"{d:2d}   {ideal[d]:.4f}   {noisy[d]:.4f}     {cdr_mean[d]:+.4f} ± {sd_:.4f}                     {abs(cdr_mean[d] - ideal[d]):.4f}       {cdr_slope[d]:.3f}")
+for nt in (5, 20):
+    print(f"d = 6, {nt:2d} схем: " + ", ".join(f"{fk:.0%} — {cdr_grid[(nt, fk)]:.3f}" for fk in (0.0, 0.1, 0.3)))
+```
+
+**Проверка задания 5.** Обучающие схемы той же структуры и с нужной долей неклиффордовых углов; при $d\ge4$ средняя оценка CDR уменьшает смещение больше чем на 40 % (при $d\le2$ разброс оценок сравним с самим смещением); наклон растёт с глубиной ($a\approx1/f$); 20 схем с 30 % неклиффордовых гейтов лучше 5 чисто клиффордовых.
+
+```{python}
+qc6_ = trotter_circuit(6)
+tr = clifford_training(qc6_, 4, 0.1, np.random.default_rng(1))
+n_rot = sum(ins.operation.name in ("rz", "rx") for ins in qc6_.data)
+for c in tr:
+    assert len(c.data) == len(qc6_.data) and c.count_ops() == qc6_.count_ops()
+    angles = [float(ins.operation.params[0]) for ins in c.data if ins.operation.name in ("rz", "rx")]
+    n_cl = sum(abs(t / (pi / 2) - round(t / (pi / 2))) < 1e-9 for t in angles)
+    assert n_cl == n_rot - round(0.1 * n_rot), (n_cl, n_rot)
+    t_orig = [float(ins.operation.params[0]) for ins in qc6_.data if ins.operation.name in ("rz", "rx")]
+    assert all(abs(t - t0) < pi / 2 + 1e-9 for t, t0 in zip(angles, t_orig)), "угол заменён не на соседний кратный π/2"
+for d in (4, 6, 8, 10):
+    assert abs(cdr_mean[d] - ideal[d]) < 0.6 * abs(noisy[d] - ideal[d]), (d, cdr_mean[d])
+slopes = [cdr_slope[d] for d in DEPTHS[1:]]
+assert slopes[-1] > slopes[0] > 1, slopes
+assert cdr_grid[(20, 0.3)] < cdr_grid[(5, 0.0)], cdr_grid
+print(f"✓ задание 5: |смещение| CDR при d = 6: {abs(cdr_mean[6] - ideal[6]):.4f} (без mitigation {abs(noisy[6] - ideal[6]):.4f}); "
+      f"наклон {slopes[0]:.2f} → {slopes[-1]:.2f}; 5 клиффордовых схем — {cdr_grid[(5, 0.0)]:.3f}, 20 схем с 30 % — {cdr_grid[(20, 0.3)]:.3f}")
+```
+
+## Задание 6. Сравнительная таблица
+
+Для каждой глубины d — |смещение|, σ и суммарное число запусков для ZNE, PEC и CDR. Постройте «карту применимости»: какой метод лучший при фиксированном бюджете запусков.
+
+*Постановка:* шум — `NOISE_G` (с релаксацией; модель PEC — по-прежнему только деполяризация, т. е. `pec_ad`). Для каждого метода — смещение $b$ (по точным средним) и **дисперсия на один запуск** $v$, так что при бюджете $N$ запусков $\mathrm{MSE} = b^2 + v/N$:
+
+- без mitigation: $b = \langle O\rangle_1 - \langle O\rangle_0$, $v = 1 - \langle O\rangle_1^2$;
+- ZNE (Ричардсон, $\lambda = 1, 3, 5$, бюджет поровну на три точки): $v = 3\sum_i\gamma_i^2(1 - \langle O\rangle_{\lambda_i}^2)$;
+- PEC: $v = \gamma_{\text{tot}}^2 - \langle O\rangle_0^2$;
+- CDR (20 схем, 10 %, бюджет поровну на 21 схему; шумом регрессии пренебрегаем): $v = 21\,a^2(1 - x_t^2)$, смещение — по `cdr_mean`, наклон — `cdr_slope`.
+
+Таблица — для $N = 10^5$; карта — лучший по MSE метод на сетке $d\in$ `DEPTHS`, $N = 10^3\ldots10^8$.
+
+```{python}
+METHODS = ("без mitigation", "ZNE", "PEC", "CDR")
+N_GRID = np.logspace(3, 8, 21)
+# bias_m[m], var_m[m] — массивы |b| и v по DEPTHS для каждого m из METHODS;
+# best[i, j] — индекс лучшего метода в METHODS при DEPTHS[i] и N_GRID[j]
+# ВАШ КОД
+raise NotImplementedError
+
+print("N = 1e5:  d   " + "   ".join(f"{m:>22s}" for m in METHODS))
+for i, d in enumerate(DEPTHS):
+    print(f"        {d:2d}   " + "   ".join(f"{bias_m[m][i]:.4f} ± {sqrt(var_m[m][i] / 1e5):.4f}      " for m in METHODS))
+from matplotlib.colors import ListedColormap
+fig, ax = plt.subplots(figsize=(6.4, 3.6))
+cmap = ListedColormap(["#999999", "#1f77b4", "#d62728", "#2ca02c"])
+N_edges = np.logspace(3 - 0.125, 8 + 0.125, len(N_GRID) + 1)
+ax.pcolormesh(N_edges, np.arange(len(DEPTHS) + 1), best, cmap=cmap, vmin=-0.5, vmax=3.5, shading="flat")
+ax.set_xscale("log")
+ax.set_yticks(np.arange(len(DEPTHS)) + 0.5, DEPTHS)
+ax.set_xlabel("бюджет запусков $N$")
+ax.set_ylabel("$d$")
+for k, m in enumerate(METHODS):
+    ax.plot([], [], "s", color=cmap(k), ms=10, label=m)
+ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8)
+ax.set_title("лучший метод по $b^2 + v/N$", fontsize=10)
+plt.tight_layout()
+plt.show()
+```
+
+**Проверка задания 6.** Таблица согласована с заданиями 3–5; при бюджете $10^3$ запусков для $d = 1$ лучше обходиться без mitigation, а для $d = 10$ — без mitigation или ZNE (у PEC и CDR дисперсия слишком велика); при бюджете $10^8$ и $d\ge4$ выигрывают методы с наименьшим смещением — PEC или CDR.
+
+```{python}
+assert set(bias_m) == set(METHODS) and all(len(bias_m[m]) == len(DEPTHS) == len(var_m[m]) for m in METHODS)
+assert np.allclose(var_m["PEC"], gam**2 - ideal_D**2) and np.all(var_m["ZNE"] > var_m["без mitigation"])
+assert best.shape == (len(DEPTHS), len(N_GRID))
+for i in range(len(DEPTHS)):
+    for j in range(len(N_GRID)):
+        assert best[i, j] == np.argmin([bias_m[m][i] ** 2 + var_m[m][i] / N_GRID[j] for m in METHODS])
+assert best[0, 0] == 0 and best[-1, 0] in (0, 1), best[:, 0]                 # малый бюджет: дешёвые методы
+assert np.all(np.isin(best[DEPTHS.index(4):, -1], [2, 3])), best[:, -1]      # наименьшее смещение — PEC или CDR
+print("✓ задание 6: лучший метод при N = 1e3 — " + ", ".join(METHODS[k] for k in best[:, 0]) +
+      "; при N = 1e8 — " + ", ".join(METHODS[k] for k in best[:, -1]) + f" (d = {DEPTHS})")
+```
+
+## Задание 7. Нарушение предположений
+
+- (а) PEC с заниженной на 30 % оценкой шума — появляется смещение;
+- (б) ZNE при когерентной ошибке пере-поворота R_x — как ведёт себя экстраполяция?
+- (в) CDR, когда схема далека от клиффордовой.
+
+*Постановка* (лекция II.4, §2.4, §3.2, §4): (а) точное среднее PEC с моделью $0{,}7p$ при истинном шуме `NOISE_DEP`, по `DEPTHS`. (б) Только когерентная ошибка: каждый `rx(θ)` устройства выполняется как `rx(θ(1 + δ))`, $\delta = 0{,}05$, в том числе в свёрнутой части схемы ($G^\dagger = R_x(-\theta(1 + \delta))$); функция `overrotate(qc, delta)` применяется **после** фолдинга; $d = 4$, $\lambda = 1, 3, 5$, идеальный симулятор. Для сравнения — стохастическая ошибка той же «силы»: после каждого `rx` паули-$X$ с вероятностью $\sin^2(\theta\delta/2)$ (паули-твирлинг пере-поворота, ЛР9). (в) Обучающие схемы далеки от целевой: без неклиффордовых гейтов (`frac_keep = 0`), 5 и 20 схем, — против 20 схем с 10 %; кроме того, шум, зависящий от углов (тот же пере-поворот поверх `NOISE_G`, 20 схем, 10 %). $d = 6$, по 30 обучающих наборов на вариант: среднее $\lvert\text{смещение}\rvert$ и доля «отказов» ($\lvert\text{смещение}\rvert > 0{,}2$, больше, чем без mitigation).
+
+```{python}
+def overrotate(qc, delta):
+    """Копия схемы, в которой каждый rx(θ) заменён на rx(θ(1 + delta))."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+DELTA = 0.05
+# (а) pec_low[i] — точное среднее PEC с моделью 0,7p при DEPTHS[i]
+# (б) coh_vals — ⟨O⟩ при λ = 1, 3, 5 (пере-поворот, d = 4); coh_est — экстраполяция Ричардсона;
+#     sto_vals, sto_est — то же для стохастической X-ошибки (при d = 4 у всех rx один угол, поэтому
+#     достаточно NoiseModel с pauli_error на "rx")
+# (в) cdr_bias[v] — массив 30 значений |оценка CDR − идеал| при d = 6 для вариантов
+#     v = "20, 10 %", "5, 0 %", "20, 0 %", "20, 10 %, пере-поворот"
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 2, figsize=(10, 3.6))
+axs[0].plot(DEPTHS, np.abs(noisy_dep - ideal_D), "k.-", label="без mitigation")
+axs[0].plot(DEPTHS, np.abs(pec_low - ideal_D), "s--", label="PEC, модель занижена на 30 %")
+axs[0].set_yscale("log")
+axs[0].set_xlabel("$d$")
+axs[0].set_ylabel("|смещение|")
+axs[0].set_title("PEC при верной модели — смещение $< 10^{-12}$", fontsize=9)
+axs[0].legend(fontsize=8, loc="lower right")
+lf = np.linspace(0, 5.2, 100)
+axs[1].plot([1, 3, 5], coh_vals, "o", ms=8, label="пере-поворот $R_x$ на 5 %")
+axs[1].plot([1, 3, 5], sto_vals, "s", ms=7, label="стохастическая $X$-ошибка")
+axs[1].plot(lf, np.polyval(np.polyfit([1, 3, 5], coh_vals, 2), lf), "-", color="C0")
+axs[1].plot(lf, np.polyval(np.polyfit([1, 3, 5], sto_vals, 2), lf), "-", color="C1")
+axs[1].axhline(ideal[4], color="gray", ls="--", label="идеальная схема")
+axs[1].set_xlabel("коэффициент усиления шума $\\lambda$")
+axs[1].set_ylabel("$\\langle Z_2Z_3\\rangle$, $d = 4$")
+axs[1].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print("(а) смещение PEC с моделью −30 %:", ", ".join(f"d={d}: {abs(v - ideal[d]):.4f}" for d, v in zip(DEPTHS, pec_low)))
+print(f"(б) пере-поворот: ⟨O⟩_1,3,5 = {np.round(coh_vals, 4).tolist()}, Ричардсон {coh_est:.4f}; стохастическая: "
+      f"{np.round(sto_vals, 4).tolist()} → {sto_est:.4f} (идеал {ideal[4]:.4f})")
+for k, v in cdr_bias.items():
+    print(f"(в) CDR, d = 6, {k:24s}: среднее |смещение| {v.mean():.4f}, медиана {np.median(v):.4f}, отказов {np.mean(v > 0.2):.0%}")
+```
+
+**Проверка задания 7.** (а) смещение PEC растёт с глубиной (≈ 0,088 при $d = 10$, как в лекции); (б) при когерентной ошибке фолдинг не меняет значение, смещение остаётся (0,0259), а стохастическую ошибку той же силы ZNE подавляет; (в) чисто клиффордово обучение на малом наборе часто отказывает (смещение больше исходного), с 20 схемами и 10 % неклиффордовых — нет.
+
+```{python}
+b_low = np.abs(pec_low - ideal_D)
+assert np.all(np.diff(b_low) > 0) and abs(b_low[-1] - 0.088) < 0.005, b_low
+assert np.allclose(coh_vals, coh_vals[0], atol=1e-9), "при когерентной ошибке GG†G = G: значения должны совпасть"
+assert abs(abs(coh_est - ideal[4]) - 0.0259) < 1e-3, coh_est
+assert abs(sto_est - ideal[4]) < 0.2 * abs(sto_vals[0] - ideal[4]), (sto_vals, sto_est)
+fail = {k: np.mean(v > 0.2) for k, v in cdr_bias.items()}
+assert all(len(v) == 30 for v in cdr_bias.values())
+assert fail["5, 0 %"] >= 0.1 and fail["20, 10 %"] <= 0.05, fail
+assert cdr_bias["5, 0 %"].mean() > 2 * cdr_bias["20, 10 %"].mean()
+print(f"✓ задание 7: (а) смещение PEC −30 % при d = 10: {b_low[-1]:.3f}; (б) когерентная: смещение {abs(coh_est - ideal[4]):.4f} "
+      f"после ZNE, стохастическая: {abs(sto_vals[0] - ideal[4]):.4f} → {abs(sto_est - ideal[4]):.4f}; "
+      f"(в) отказов CDR: {fail['20, 10 %']:.0%} (20 схем, 10 %) против {fail['5, 0 %']:.0%} (5 клиффордовых схем)")
+```
+
+## Дополнительное задание (*)
+
+Проверка симметрий (пост-селекция по чётности) для VQE молекулы H₂ из ЛР8; сравнение с ZNE.
+
+*Постановка:* гамильтониан `H2_OP` (ЛР8, $R = 0{,}7414$ Å). Анзац — $\cos\frac\theta2\lvert0011\rangle + \sin\frac\theta2\lvert1100\rangle$ (строки Qiskit; хартри-фоковское состояние — спин-орбитали 0, 1 заняты): `ry(θ, 0)`, `cx(0, 1)`, `cx(0, 2)`, `cx(0, 3)`, `rx(π, 2)`, `rx(π, 3)`; $\theta$ найдите на идеальном симуляторе. Шум — `NOISE_G`. Симметрия — чётность $S = Z^{\otimes4}$ (число электронов чётно), она коммутирует со всеми членами $H$. Пост-селекция по $S = +1$ даёт оценку $E_{\text{SV}} = \operatorname{Tr}(P\rho H)/\operatorname{Tr}(P\rho)$, $P = (I + S)/2$; на устройстве её получают измерением $\langle H\rangle$ и $\langle HS\rangle$ (те же паули-строки, умноженные на $S$) или чётности на вспомогательном кубите. Считайте по точной матрице плотности Aer (`save_density_matrix`). Сравните ошибки (мХа) без mitigation, с пост-селекцией, ZNE (Ричардсон, $\lambda = 1, 3, 5$) и их комбинации; химическая точность — 1,6 мХа.
+
+```{python}
+E_FCI = np.linalg.eigvalsh(H2_OP.to_matrix())[0]
+S_par = SparsePauliOp("ZZZZ")
+
+
+def h2_circuit(theta):
+    qc = QuantumCircuit(4)
+    qc.ry(theta, 0)
+    qc.cx(0, 1)
+    qc.cx(0, 2)
+    qc.cx(0, 3)
+    qc.rx(pi, 2)
+    qc.rx(pi, 3)
+    return qc
+
+
+# theta_opt — оптимальный угол; e_raw, e_sv, e_zne, e_zne_sv — энергии (Ха) без mitigation, с пост-селекцией,
+# ZNE и ZNE по значениям после пост-селекции; acc — доля принятых исходов Tr(Pρ) при λ = 1
+# ВАШ КОД
+raise NotImplementedError
+
+for name, e in (("без mitigation", e_raw), ("пост-селекция", e_sv), ("ZNE", e_zne), ("ZNE + пост-селекция", e_zne_sv)):
+    print(f"{name:20s}: E = {e:.5f} Ха, ошибка {1e3 * (e - E_FCI):+.2f} мХа")
+print(f"FCI {E_FCI:.5f} Ха; θ = {theta_opt:.4f}; доля принятых исходов {acc:.4f}")
+```
+
+```{python}
+assert abs(Statevector(h2_circuit(theta_opt)).expectation_value(H2_OP).real - E_FCI) < 1e-8, "анзац не достигает FCI"
+assert abs(e_sv - E_FCI) < abs(e_raw - E_FCI) and abs(e_zne - E_FCI) < abs(e_raw - E_FCI)
+assert abs(e_zne_sv - E_FCI) < abs(e_raw - E_FCI) / 5 and 0.8 < acc < 1
+print(f"✓ дополнительное задание: ошибка {1e3 * abs(e_raw - E_FCI):.1f} мХа → пост-селекция {1e3 * abs(e_sv - E_FCI):.1f}, "
+      f"ZNE {1e3 * abs(e_zne - E_FCI):.1f}, вместе {1e3 * abs(e_zne_sv - E_FCI):.2f} мХа; принято {acc:.3f}")
+```
+
+## Контрольные вопросы
+
+1. Почему error mitigation не масштабируется на большие глубины? Сформулируйте результат о фундаментальном пределе.
+2. Почему PEC несмещён только при точной модели шума?
+3. Чем глобальный и локальный фолдинг отличаются по качеству экстраполяции?
+4. В каком режиме CDR лучше ZNE и почему?
