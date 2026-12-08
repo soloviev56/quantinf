@@ -1,0 +1,438 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР14_Поверхностный_код/решение.qmd, затем `labs.py build`.
+title: "ЛР14. Поверхностный код: схемный шум, декодирование, порог"
+jupyter: python3
+---
+
+**Лекции:** [II.7](../../Лекции/Часть_II/II.07_Топологические_коды/лекция.qmd)–[II.8](../../Лекции/Часть_II/II.08_Отказоустойчивость/лекция.qmd). **Стек:** Stim, PyMatching, sinter.
+
+**Цель:** воспроизвести стандартный численный эксперимент по поверхностному коду, найти порог и масштабирование логической ошибки, сделать ресурсную оценку. Работа — основа для темы ВКР о декодерах.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Построение схем, сбор статистики и поиск пересечений после проверки перенесите в `qlib` (например, `qlib/surface.py`, рядом с `qlib/qec.py` из ЛР13), а проверки — в `tests/` (см. общие положения практикума). Вся работа на Stim и PyMatching идёт около 2 минут в один поток.
+
+**Соглашения.** Логическая ошибка $p_L$ — доля испытаний (одна схема памяти из `rounds` раундов), в которых предсказание декодера для наблюдаемой не совпало с её значением. Ошибка **на раунд** $\varepsilon$ определяется из $1 - 2p_L = (1 - 2\varepsilon)^{\text{rounds}}$ (`sinter.shot_error_rate_to_piece_error_rate(p_L, pieces=rounds)`). Порог — точка пересечения кривых $p_L(p)$ соседних дистанций (каждая схема — $d$ раундов): линейная интерполяция $\log p_L^{(d)} - \log p_L^{(d+2)}$ по $\log p$ между соседними точками сетки, где разность меняет знак. Кривые ошибки **на раунд** при малых $d$ пересекаются заметно правее (задание 3): нормировка на разное число раундов около порога, где $p_L\sim0{,}1$, «поднимает» большие дистанции; при $d\to\infty$ оба определения дают один порог.
+
+**Про sinter.** `sinter.collect` распараллеливает сбор статистики по процессам и останавливается по `max_errors`/`max_shots`; рабочие процессы запускаются способом `spawn`, поэтому в скрипте `collect` нужно вызывать под `if __name__ == "__main__":` (в Jupyter это не нужно). Чтобы ноутбук одинаково работал и в Jupyter, и как скрипт, в заданиях ниже тот же цикл «сэмплировать пачку → декодировать → остановиться по числу ошибок» пишется в одном процессе (задание 2), а из sinter берутся `fit_binomial` (доверительный интервал) и `shot_error_rate_to_piece_error_rate`. В своём ноутбуке можете пользоваться `sinter.collect(num_workers=…)` — числа будут те же в пределах статистики.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите число физических кубитов повёрнутого поверхностного кода дистанции $d$ (данные + вспомогательные);
+- объясните, что такое детектор и модель ошибок детекторов (DEM) в Stim.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import time
+
+import numpy as np
+import matplotlib.pyplot as plt
+import stim
+import pymatching
+import sinter
+
+rng = np.random.default_rng(2026)
+
+
+def new_seed():
+    """Зерно для сэмплера Stim из общего генератора: compile_detector_sampler(seed=new_seed())."""
+    return int(rng.integers(2**31))
+
+
+def per_round(pl, rounds):
+    """Логическая ошибка на раунд по ошибке за rounds раундов: 1 − 2p_L = (1 − 2ε)^rounds."""
+    f = np.vectorize(lambda x: sinter.shot_error_rate_to_piece_error_rate(float(x), pieces=rounds))
+    out = f(np.asarray(pl, dtype=float))
+    return float(out) if out.ndim == 0 else out
+
+
+def binom_sigma(pl, shots):
+    """Стандартная ошибка оценки вероятности по shots испытаниям (не меньше, чем при одном событии)."""
+    pl = np.asarray(pl, dtype=float)
+    return np.sqrt(np.maximum(pl * (1 - pl), 1 / np.asarray(shots)) / shots)
+```
+
+## Задание 1. Генерация схем
+
+`stim.Circuit.generated("surface_code:rotated_memory_z", distance=d, rounds=d, ...)` с деполяризующим шумом после клиффордовых гейтов, при сбросе и измерении. Изучите схему: число кубитов, детекторы, логическое наблюдаемое. Нарисуйте граф совпадений для $d = 3$.
+
+*Соглашения.* `surface_circuit(d, p, rounds=None)` — схема с `after_clifford_depolarization=p`, `after_reset_flip_probability=p`, `before_measure_flip_probability=p` и `before_round_data_depolarization=p` (деполяризация кубитов данных перед каждым раундом — шум простоя, пока измеряется синдром). Это стандартная схемная модель «одной силы $p$ на всё», для которой и приводится порог 0,5–1 %; без шума простоя порог выше — около 1,4 % (проверьте). `rounds=None` означает `rounds = d`. Граф совпадений — рёбра `pymatching.Matching.from_detector_error_model(circuit.detector_error_model(decompose_errors=True)).edges()`: тройки `(u, v, атрибуты)`, `v = None` — ребро к границе. Координаты детекторов — `circuit.get_detector_coordinates()` (словарь: номер → $(x, y, t)$). Классифицируйте рёбра: **пространственные** (оба детектора в одном раунде $t$), **временные** (одна и та же проверка, $(x, y)$ совпадают, разные $t$), **диагональные** (остальные — следы ошибок в середине раунда, распространённых через CNOT), **граничные**.
+
+```{python}
+def surface_circuit(d, p, rounds=None):
+    """Память на повёрнутом поверхностном коде (базис Z), схемный шум силы p."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def matching_edges(circuit):
+    """Рёбра графа совпадений: список (u, v или None, вероятность, переворачивает ли наблюдаемую)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def classify_edges(circuit, edges):
+    """Словарь тип → список рёбер; типы: "пространственные", "временные", "диагональные", "граничные"."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# summary[d] — словарь: "qubits" (число используемых кубитов), "detectors", "observables",
+# "obs_size" (число измерений в логическом наблюдаемом) для d = 3, 5, 7 при rounds = d
+summary = {}
+# ВАШ КОД
+raise NotImplementedError
+
+c3 = surface_circuit(3, 0.001)
+edges3 = matching_edges(c3)
+kinds3 = classify_edges(c3, edges3)
+co3 = c3.get_detector_coordinates()
+fig = plt.figure(figsize=(6.4, 5.2))
+ax = fig.add_subplot(projection="3d")
+colors = {"пространственные": "tab:blue", "временные": "tab:green", "диагональные": "tab:red", "граничные": "tab:gray"}
+for kind, es in kinds3.items():
+    for u, v, _, _ in es:
+        a = co3[u]
+        b = co3[v] if v is not None else (a[0] + 0.8 * np.sign(a[0] - 3 + 1e-9), a[1], a[2])   # граница — штрих наружу
+        ax.plot([a[0], b[0]], [a[1], b[1]], [a[2], b[2]], color=colors[kind], lw=1, alpha=0.7,
+                ls=":" if v is None else "-")
+    ax.plot([], [], color=colors[kind], label=f"{kind} ({len(es)})")
+pts = np.array([co3[i] for i in range(c3.num_detectors)])
+ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2], color="k", s=15)
+ax.set_xlabel("$x$")
+ax.set_ylabel("$y$")
+ax.set_zlabel("раунд $t$")
+ax.set_title("граф совпадений, $d = 3$, 3 раунда", fontsize=10)
+ax.legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+for d, s in summary.items():
+    print(f"d = {d}: кубитов {s['qubits']}, детекторов {s['detectors']}, наблюдаемых {s['observables']}, "
+          f"в наблюдаемом {s['obs_size']} измерений")
+print("d = 3: рёбер " + ", ".join(f"{k} {len(v)}" for k, v in kinds3.items()))
+```
+
+**Проверка задания 1.** Кубитов $2d^2 - 1$; детекторов $d(d^2 - 1)$ — в первом и последнем слое по $(d^2-1)/2$ ($Z$-проверки), в $d - 1$ промежуточных по $d^2 - 1$; наблюдаемое — $\bar Z$ на $d$ кубитах данных; в графе есть рёбра всех четырёх типов.
+
+```{python}
+for d, s in summary.items():
+    assert s["qubits"] == 2 * d * d - 1, f"d = {d}: кубитов {s['qubits']}"
+    assert s["detectors"] == d * (d * d - 1) and s["observables"] == 1 and s["obs_size"] == d, s
+assert c3.num_detectors == 24 and all(len(v) > 0 for v in kinds3.values()), {k: len(v) for k, v in kinds3.items()}
+assert sum(len(v) for v in kinds3.values()) == len(edges3)
+assert all(not flip for _, v, _, flip in kinds3["временные"]), "временное ребро (ошибка измерения) не меняет наблюдаемое"
+ts3 = sorted({co3[i][2] for i in range(24)})
+assert len(ts3) == 4 and sum(co3[i][2] == ts3[0] for i in range(24)) == 4
+print(f"✓ задание 1: кубитов 17/49/97, детекторов 24/120/336; граф d = 3 — {len(edges3)} рёбер "
+      f"({', '.join(f'{k} {len(v)}' for k, v in kinds3.items())})")
+```
+
+## Задание 2. Декодирование
+
+PyMatching по DEM; сбор статистики через `sinter` с ограничением по числу ошибок (`max_errors`) для экономии времени.
+
+*Соглашения.* `collect(circuit, max_shots, max_errors)` строит `pymatching.Matching` по DEM, сэмплирует пачками (`compile_detector_sampler(seed=new_seed()).sample(n, separate_observables=True)`), декодирует `decode_batch` и останавливается, как только набралось `max_errors` ошибок или `max_shots` испытаний; возвращает `(shots, errors)`. Начните с пачки $10^4$ и удваивайте её (не больше $2\cdot10^5$): при малом $p_L$ так меньше накладных расходов. Ошибка оценки — интервал `sinter.fit_binomial(num_shots=…, num_hits=…, max_likelihood_factor=1000)` (отношение правдоподобий $10^3$, $\approx\pm3{,}7\sigma$).
+
+```{python}
+def collect(circuit, max_shots, max_errors, batch=10_000):
+    """(shots, errors) для памяти circuit с декодером PyMatching; остановка по max_errors или max_shots."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# демонстрация: d = 5, p = 0,5 %; ci — интервал sinter.fit_binomial
+t0 = time.perf_counter()
+shots2, errs2 = collect(surface_circuit(5, 0.005), 1_000_000, 500)
+dt2 = time.perf_counter() - t0
+fit2 = sinter.fit_binomial(num_shots=shots2, num_hits=errs2, max_likelihood_factor=1000)
+print(f"d = 5, p = 0,5 %: {errs2} ошибок за {shots2} испытаний ({dt2:.1f} с); p_L = {errs2 / shots2:.4f}, "
+      f"интервал [{fit2.low:.4f}, {fit2.high:.4f}]; на раунд {per_round(errs2 / shots2, 5):.5f}")
+```
+
+**Проверка задания 2.** Без шума — ни одной ошибки; остановка по `max_errors` и по `max_shots`; два независимых запуска согласуются; одиночная ошибка данных исправляется.
+
+```{python}
+s0, e0 = collect(surface_circuit(3, 0.0), 20_000, 10)
+assert e0 == 0 and s0 == 20_000, (s0, e0)
+sa, ea = collect(surface_circuit(3, 0.01), 10**7, 300)
+assert 300 <= ea and sa < 10**7, (sa, ea)                       # остановилось по числу ошибок
+sb, eb = collect(surface_circuit(3, 0.01), 30_000, 10**9)
+assert sb == 30_000, sb                                         # остановилось по числу испытаний
+pa, pb = ea / sa, eb / sb
+assert abs(pa - pb) < 5 * np.hypot(binom_sigma(pa, sa), binom_sigma(pb, sb)), (pa, pb)
+assert errs2 >= 500 and fit2.low < errs2 / shots2 < fit2.high
+c_one = stim.Circuit.generated("surface_code:rotated_memory_z", distance=3, rounds=3)
+data_q = [t.value for t in c_one[-1 - next(i for i, inst in enumerate(c_one[::-1]) if inst.name == "M")].targets_copy()]
+i_rep = next(i for i, inst in enumerate(c_one) if isinstance(inst, stim.CircuitRepeatBlock))
+c_one.insert(i_rep, stim.CircuitInstruction("X_ERROR", [data_q[4]], [1.0]))   # X на центральном кубите данных после 1-го раунда
+m_one = pymatching.Matching.from_detector_error_model(surface_circuit(3, 0.001).detector_error_model(decompose_errors=True))
+d_one, o_one = c_one.compile_detector_sampler(seed=new_seed()).sample(1, separate_observables=True)
+assert d_one.any() and np.array_equal(m_one.decode_batch(d_one), o_one), "одиночная ошибка должна исправляться"
+print(f"✓ задание 2: p = 1 %, d = 3 — {pa:.4f} ({sa} исп.) и {pb:.4f} ({sb} исп.); d = 5, p = 0,5 % — {errs2 / shots2:.4f}")
+```
+
+## Задание 3. Порог
+
+Логическая ошибка на раунд от $p\in[0{,}1\,\%;\ 2\,\%]$ для $d = 3, 5, 7$ (9 — на повышенный балл). Найдите пересечение кривых. *Контроль:* для этой модели порядка 0,5–1 %.
+
+*Постановка.* 10 точек $p$ (заданы ниже), `max_errors=500`, `max_shots=200_000` (при малых $p$ и больших $d$ ошибок меньше — точки с большей погрешностью). Порог — среднее двух пересечений ($d = 3/5$ и $5/7$) кривых $p_L$ за всю схему (`pth3`). Для сравнения найдите и среднее пересечение кривых ошибки на раунд (`pth3_round`) — у малых дистанций они заметно различаются.
+
+```{python}
+ds3 = [3, 5, 7]
+ps3 = np.array([0.001, 0.002, 0.003, 0.004, 0.006, 0.008, 0.010, 0.012, 0.015, 0.02])
+
+
+def crossing(ps, ea, eb):
+    """Пересечение кривых ea(p) (меньшая дистанция) и eb(p): интерполяция log ea − log eb по log p."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# shots3[k, i], errs3[k, i] — испытания и ошибки при d = ds3[k], p = ps3[i]; eps3 — ошибка на раунд;
+# pth3 — порог (среднее пересечений 3/5 и 5/7 по p_L за схему); pth3_round — то же по ошибке на раунд
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.2, 4.0))
+for k, (d, mk) in enumerate(zip(ds3, "os^")):
+    pl = errs3[k] / shots3[k]
+    lo, hi = per_round(np.maximum(pl - binom_sigma(pl, shots3[k]), 1e-12), d), per_round(pl + binom_sigma(pl, shots3[k]), d)
+    ax.errorbar(ps3, eps3[k], yerr=[eps3[k] - lo, hi - eps3[k]], fmt=mk + "-", ms=4, label=f"$d = {d}$")
+ax.axvline(pth3, color="gray", ls="--", lw=1, label=f"порог (по $p_L$ за схему) ≈ {100 * pth3:.2f} %".replace(".", ","))
+ax.axvline(pth3_round, color="gray", ls=":", lw=1, label=f"пересечение на раунд ≈ {100 * pth3_round:.2f} %".replace(".", ","))
+ax.set_xscale("log")
+ax.set_yscale("log")
+ax.set_xlabel("вероятность ошибки $p$ (схемная модель)")
+ax.set_ylabel("логическая ошибка на раунд $\\varepsilon$")
+ax.legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+for k, d in enumerate(ds3):
+    print(f"d = {d}: " + ", ".join(f"{e:.2e}" for e in eps3[k]))
+print(f"порог по p_L за схему {pth3:.4f}; пересечения на раунд: "
+      + ", ".join(f"{crossing(ps3, eps3[k], eps3[k + 1]):.4f}" for k in range(2)) + f" (среднее {pth3_round:.4f})")
+```
+
+**Проверка задания 3.** Ниже порога ошибка падает с ростом $d$, выше — растёт; порог в диапазоне 0,5–1 %; пересечение кривых ошибки на раунд — правее.
+
+```{python}
+assert eps3.shape == (3, len(ps3)) and np.all(errs3 <= shots3)
+assert np.all(np.diff(eps3[:, 2]) < 0), "при p = 0,3 % ошибка на раунд должна падать с d"
+assert np.all(np.diff(eps3[:, -1]) > 0), "при p = 2 % — расти с d"
+assert abs(crossing(np.array([1.0, 2.0]), np.array([1.0, 4.0]), np.array([0.5, 8.0])) - 2 ** 0.5) < 1e-12
+assert 0.005 < pth3 < 0.01, f"порог {pth3:.4f}"
+assert pth3 < pth3_round < 0.02, f"пересечение на раунд {pth3_round:.4f}"
+print(f"✓ задание 3: порог схемной модели ≈ {100 * pth3:.2f} % (на раунд — {100 * pth3_round:.2f} %); при p = 0,3 % ε(d = 3, 5, 7) = "
+      + ", ".join(f"{e:.1e}" for e in eps3[:, 2]))
+```
+
+## Задание 4. Масштабирование
+
+При $p = 0{,}1\,\%$, $0{,}2\,\%$, $0{,}3\,\%$ найдите коэффициент подавления $\Lambda = p_L(d)/p_L(d + 2)$. Проверьте аппроксимацию $p_L\approx A(p/p_{\text{th}})^{(d+1)/2}$.
+
+*Постановка.* $d = 3, 5, 7$, ошибка на раунд, `max_errors=200`, `max_shots` $= 4\cdot10^6$ (при $p = 0{,}1$ %, $d = 7$ ошибок будет меньше 200 — это самая дорогая точка, $\approx20$ с). Подгонка: $\log\varepsilon = \log A + \frac{d+1}2(\log p - \log p_{\text{th}})$ — линейная по двум неизвестным $\log A$ и $\log p_{\text{th}}$ (МНК по 9 точкам).
+
+```{python}
+ps4 = np.array([0.001, 0.002, 0.003])
+ds4 = [3, 5, 7]
+# eps4[k, i] — ошибка на раунд при d = ds4[k], p = ps4[i]; shots4, errs4 — статистика;
+# lam4[j, i] — Λ между d = ds4[j] и ds4[j + 1]; A4, pth4 — параметры подгонки
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.2, 4.0))
+dd = np.arange(3, 8)
+for i, (p, mk) in enumerate(zip(ps4, "os^")):
+    rel = binom_sigma(errs4[:, i] / shots4[:, i], shots4[:, i]) / (errs4[:, i] / shots4[:, i])
+    l, = ax.plot([], [])
+    ax.errorbar(ds4, eps4[:, i], yerr=eps4[:, i] * rel, fmt=mk, color=l.get_color(), label=f"$p = {100 * p:.1f}$ %".replace(".", ","))
+    ax.plot(dd, A4 * (p / pth4) ** ((dd + 1) / 2), "--", color=l.get_color(), lw=1)
+ax.set_yscale("log")
+ax.set_xticks(ds4)
+ax.set_xlabel("дистанция $d$")
+ax.set_ylabel("логическая ошибка на раунд $\\varepsilon$")
+ax.set_title(f"штрих — $A(p/p_{{th}})^{{(d+1)/2}}$, $A = {A4:.3f}$, $p_{{th}} = {100 * pth4:.2f}$ %".replace(".", ","), fontsize=10)
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for i, p in enumerate(ps4):
+    print(f"p = {100 * p:.1f} %: ε = " + ", ".join(f"{e:.2e} ({n} ош.)" for e, n in zip(eps4[:, i], errs4[:, i]))
+          + f"; Λ_3/5 = {lam4[0, i]:.2f}, Λ_5/7 = {lam4[1, i]:.2f}")
+print(f"подгонка: A = {A4:.4f}, p_th = {pth4:.4f}")
+```
+
+**Проверка задания 4.** $\Lambda > 1$ и убывает с ростом $p$, примерно как $p_{\text{th}}/p$; подгонка описывает все точки в пределах множителя 2, а $p_{\text{th}}$ из неё — того же порядка, что порог задания 3.
+
+```{python}
+assert np.all(lam4 > 1.5), np.round(lam4, 2)
+assert np.all(lam4[:, 0] > lam4[:, 2]), "Λ должен убывать с ростом p"
+assert 3 < lam4[0, 0] < 15 and 1.5 < lam4[0, 2] < 5, np.round(lam4, 2)
+fit = A4 * (P / pth4) ** ((D + 1) / 2)
+assert np.all(np.abs(np.log(eps4 / fit)) < np.log(2)), np.round(eps4 / fit, 2)
+assert 0.5 * pth3 < pth4 < 2.5 * pth3 and 0.005 < A4 < 1, (A4, pth4)
+print(f"✓ задание 4: Λ(0,1 %) = {lam4[0, 0]:.1f} и {lam4[1, 0]:.1f}, Λ(0,3 %) = {lam4[0, 2]:.1f} и {lam4[1, 2]:.1f}; "
+      f"A = {A4:.3f}, p_th = {100 * pth4:.2f} %")
+```
+
+## Задание 5. Модели шума
+
+Сравните пороги в трёх моделях: code capacity (только данные, идеальное измерение), феноменологической (шум данных + ошибки измерения синдрома) и схемной. *Контроль:* порядки ~10 %, ~3 %, ~1 %.
+
+*Постановка* (как в лекции II.7, §5): в первых двух моделях — независимые $X$-ошибки на данных с вероятностью $p$ (память $Z$ чувствительна только к ним): схема `surface_code:rotated_memory_z` с `before_round_data_depolarization=p`, в тексте которой `DEPOLARIZE1` заменено на `X_ERROR` (`stim.Circuit(str(c).replace(...))`). Code capacity — `rounds=1`, измерения идеальны; феноменологическая — `rounds=d` и `before_measure_flip_probability=p`; схемная — `surface_circuit` (задание 3 — уже посчитана). $d = 3, 5, 7$ (code capacity — и 9), сетки $p$ заданы ниже, `max_errors=1000`, `max_shots=200_000`. Порог — среднее пересечений соседних дистанций по $p_L$ за схему, как в задании 3.
+
+```{python}
+def model_circuit(d, p, model):
+    """Память Z: model = "code_capacity" | "phenomenological" | "circuit"."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+grids5 = {"code_capacity": (np.array([0.07, 0.08, 0.09, 0.10, 0.11, 0.12, 0.13]), [3, 5, 7, 9]),
+          "phenomenological": (np.array([0.016, 0.02, 0.024, 0.028, 0.032, 0.036]), [3, 5, 7])}
+# pl5[model] — массив (дистанции × p) логической ошибки за схему; pth5[model] — порог для всех трёх моделей
+# (для "circuit" возьмите pth3)
+pl5, pth5 = {}, {}
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 3, figsize=(12.0, 3.6))
+titles = {"code_capacity": "code capacity", "phenomenological": "феноменологическая", "circuit": "схемная"}
+for ax, model in zip(axs, ("code_capacity", "phenomenological", "circuit")):
+    ps, ds, E = (*grids5[model], pl5[model]) if model in grids5 else (ps3, ds3, errs3 / shots3)
+    for k, (d, mk) in enumerate(zip(ds, "os^D")):
+        ax.plot(ps, E[k], mk + "-", ms=4, label=f"$d = {d}$")
+    ax.axvline(pth5[model], color="gray", ls="--", lw=1)
+    if model == "circuit":
+        ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_title(f"{titles[model]}: порог ≈ {100 * pth5[model]:.2g} %".replace(".", ","), fontsize=10)
+    ax.set_xlabel("$p$")
+axs[0].set_ylabel("логическая ошибка за схему $p_L$")
+axs[0].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print("пороги: " + ", ".join(f"{titles[m]} {100 * v:.2f} %" for m, v in pth5.items()))
+```
+
+**Проверка задания 5.** В code capacity $X$-ошибки появляются только перед единственным раундом; пороги — около 10 %, 3 % и 1 % и идут в этом порядке.
+
+```{python}
+c_cc = model_circuit(3, 0.1, "code_capacity")
+assert "DEPOLARIZE1" not in str(c_cc) and "X_ERROR(0.1)" in str(c_cc) and c_cc.num_detectors == 8
+c_ph = model_circuit(5, 0.02, "phenomenological")
+assert "DEPOLARIZE" not in str(c_ph) and c_ph.num_detectors == 5 * 24
+assert 0.085 < pth5["code_capacity"] < 0.115, pth5
+assert 0.022 < pth5["phenomenological"] < 0.034, pth5
+assert pth5["code_capacity"] > 2.5 * pth5["phenomenological"] and pth5["phenomenological"] > 1.5 * pth5["circuit"]
+print(f"✓ задание 5: пороги {100 * pth5['code_capacity']:.1f} % / {100 * pth5['phenomenological']:.1f} % / "
+      f"{100 * pth5['circuit']:.2f} %")
+```
+
+## Задание 6. Ресурсная оценка
+
+Какая дистанция нужна для $p_L = 10^{-12}$ за раунд при $p = 10^{-3}$? Сколько это физических кубитов на логический? Сопоставьте с оценками для алгоритма Шора (ЛР7).
+
+*Постановка.* По подгонке задания 4: наименьшее нечётное $d$ с $A(p/p_{\text{th}})^{(d+1)/2}\le10^{-12}$; число кубитов — $2d^2 - 1$. Для сравнения — та же оценка с «учебными» $A = 0{,}1$, $p_{\text{th}} = 1$ % (лекция II.7, §5.3) и при $p = 2\cdot10^{-3}$. Для Шора возьмите $2n + 3$ логических кубитов ($n = 2048$, схема Борегара, ЛР7) без учёта фабрик магических состояний.
+
+```{python}
+def distance_needed(A, pth, p, target=1e-12):
+    """Наименьшее нечётное d >= 3 с A (p/pth)^((d+1)/2) <= target."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# res6[(название, p)] = (d, физических кубитов на логический); n_log_shor — логических кубитов для RSA-2048;
+# n_phys_shor — физических кубитов (по нашей подгонке при p = 1e-3)
+res6 = {}
+# ВАШ КОД
+raise NotImplementedError
+
+for (name, p), (d, nq) in res6.items():
+    print(f"{name:20s} p = {p:.0e}: d = {d}, {nq} физических кубитов на логический")
+print(f"Шор, RSA-2048: {n_log_shor} логических кубитов × {res6[('подгонка ЛР14', 1e-3)][1]} = {n_phys_shor:.2e} физических "
+      f"(без фабрик магических состояний)")
+```
+
+**Проверка задания 6.** Учебная оценка — $d = 21$ (881 кубит) и $d = 31$ (1921 кубит), как в лекции II.7; наша подгонка даёт дистанцию того же порядка; для Шора — миллионы физических кубитов.
+
+```{python}
+assert distance_needed(0.1, 0.01, 1e-3) == 21 and distance_needed(0.1, 0.01, 2e-3) == 31
+assert res6[("A = 0,1, p_th = 1 %", 1e-3)] == (21, 881) and res6[("A = 0,1, p_th = 1 %", 2e-3)] == (31, 1921)
+d_fit, nq_fit = res6[("подгонка ЛР14", 1e-3)]
+assert d_fit % 2 == 1 and 15 <= d_fit <= 35 and nq_fit == 2 * d_fit**2 - 1
+assert res6[("подгонка ЛР14", 2e-3)][0] > d_fit
+assert n_log_shor == 4099 and 1e6 < n_phys_shor < 2e7
+print(f"✓ задание 6: при p = 1e-3 нужно d = {d_fit} ({nq_fit} кубитов на логический); Шор — {n_phys_shor:.1e} физических кубитов")
+```
+
+## Дополнительное задание (*), на выбор
+
+- (а) собственный декодер union-find для модели code capacity; сравнение с MWPM по точности и времени;
+- (б) асимметричный шум (Z-bias = 10, 100) и XZZX-код против CSS-поверхностного кода;
+- (в) небольшой нейросетевой декодер (MLP по синдромам, $d = 3$) и сравнение с MWPM.
+
+*В эталоне — вариант (а).* Граф декодирования берётся из PyMatching для схемы code capacity задания 5 (`matching_edges`): вершины — детекторы, плюс одна граничная вершина с номером `num_detectors`, к которой ведут граничные рёбра; у каждого ребра — признак переворота наблюдаемой. Union-find (Дельфосс–Никерсон; лекция II.7, §4.2): нечётные кластеры, не касающиеся границы, растут на полребра; полностью выросшее ребро сливает кластеры; кластер, коснувшийся граничной вершины, считается нейтральным. Затем очистка остовного леса выросших рёбер (если в компоненте есть граничная вершина — она корень). Сравнение: те же выборки синдромов для UF и MWPM, $d = 3, 5, 7, 9$, $p$ — сетка code capacity из задания 5, по $10^4$ испытаний; время на испытание.
+
+```{python}
+def uf_graph(circuit):
+    """(номер граничной вершины nb, рёбра [(u, v, flip)], смежность adj[v] — номера рёбер)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def uf_decode(defects, graph):
+    """Предсказание переворота наблюдаемой (bool) по списку сработавших детекторов."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+ps_uf, ds_uf = grids5["code_capacity"][0], [3, 5, 7, 9]
+shots_uf = 10_000
+# pl_uf[k, i], pl_mw[k, i] — p_L UF и MWPM на одних и тех же выборках; t_uf[k], t_mw[k] — время на испытание (с)
+# при p = 0,1 для d = ds_uf[k]; pth_uf — порог UF (среднее пересечений соседних d)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 2, figsize=(10.4, 3.8))
+for k, (d, mk) in enumerate(zip(ds_uf, "os^D")):
+    l, = axs[0].plot(ps_uf, pl_mw[k], mk + "-", ms=4, label=f"MWPM, $d = {d}$")
+    axs[0].plot(ps_uf, pl_uf[k], mk + "--", ms=4, mfc="none", color=l.get_color(), label=f"UF, $d = {d}$")
+axs[0].set_xlabel("$p$ ($X$-ошибки на данных)")
+axs[0].set_ylabel("$p_L$")
+axs[0].set_title(f"code capacity: порог MWPM ≈ {100 * pth_mw:.1f} %, UF ≈ {100 * pth_uf:.1f} %".replace(".", ","), fontsize=10)
+axs[0].legend(fontsize=7, ncol=2)
+axs[1].semilogy(ds_uf, 1e6 * t_mw, "o-", label="PyMatching (C++)")
+axs[1].semilogy(ds_uf, 1e6 * t_uf, "s--", label="union-find (Python)")
+axs[1].set_xticks(ds_uf)
+axs[1].set_xlabel("$d$")
+axs[1].set_ylabel("время на испытание, мкс ($p = 0{,}1$)")
+axs[1].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"пороги: MWPM {pth_mw:.4f}, UF {pth_uf:.4f}")
+for k, d in enumerate(ds_uf):
+    print(f"d = {d}: p = 0,08 — MWPM {pl_mw[k, 1]:.4f}, UF {pl_uf[k, 1]:.4f}; время UF/MWPM = {t_uf[k] / t_mw[k]:.0f}")
+```
+
+```{python}
+g3 = uf_graph(model_circuit(3, 0.05, "code_capacity"))
+nb3, e3, _ = g3
+for u, v, flip in e3:                                   # одиночная ошибка (ребро) исправляется
+    assert uf_decode([u] if v == nb3 else [u, v], g3) == flip
+assert uf_decode([], g3) is False or uf_decode([], g3) == 0
+diff = pl_uf - pl_mw
+assert np.all(diff > -4 * np.sqrt((pl_uf + pl_mw) / shots_uf)), np.round(diff, 4)   # UF не лучше MWPM
+assert np.mean(diff) > 0, "UF в среднем должен уступать MWPM"
+assert 0.075 < pth_uf < 0.11 and 0.085 < pth_mw < 0.115, (pth_uf, pth_mw)
+print(f"✓ дополнительное задание (а): пороги UF {100 * pth_uf:.1f} %, MWPM {100 * pth_mw:.1f} %; "
+      f"UF хуже MWPM в среднем на {np.mean(diff):.4f}")
+```
+
+## Контрольные вопросы
+
+1. Почему число раундов измерения синдрома берут $\sim d$?
+2. Почему порог в схемной модели на порядок ниже, чем в code capacity?
+3. Как связаны декодирование поверхностного кода и задача о паросочетании?
+4. Что означает $\Lambda > 2$ в эксперименте Google и почему это важная веха?
