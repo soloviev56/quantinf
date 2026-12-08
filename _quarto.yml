@@ -132,6 +132,8 @@ website:
             href: Лабораторные/ЛР11_Томография_и_RB/лабораторная.qmd
           - text: "ЛР12. Error mitigation"
             href: Лабораторные/ЛР12_Error_mitigation/лабораторная.qmd
+          - text: "ЛР13. Коды повторения и код Стина"
+            href: Лабораторные/ЛР13_Коды_повторения_и_Стина/лабораторная.qmd
 
 filters:
   - path: filters/lecture.lua

@@ -1,0 +1,613 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР13_Коды_повторения_и_Стина/решение.qmd, затем `labs.py build`.
+title: "ЛР13. Коды повторения и код Стина: синдромы и логическая ошибка"
+jupyter: python3
+---
+
+**Лекции:** [II.5](../../Лекции/Часть_II/II.05_Основы_QEC/лекция.qmd)–[II.6](../../Лекции/Часть_II/II.06_Стабилизаторные_коды/лекция.qmd). **Стек:** Qiskit, Aer (динамические схемы); Stim, PyMatching.
+
+**Цель:** реализовать измерение синдрома и коррекцию; численно проверить условия Книлла–Лафламма; увидеть, почему важна отказоустойчивая схема извлечения синдрома.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции `stab_projector`, `kl_check`, табличный декодер и построение схем Stim после проверки перенесите в `qlib` (например, `qlib/qec.py`; `pauli` — в `qlib/stabilizer.py` из ЛР5), а проверки — в `tests/` (см. общие положения практикума). Вспомогательные функции в ячейке подготовки можно заменить своими из `qlib`.
+
+**Соглашения.** Паули-строка `"XZIY"` — оператор $X_1Z_2Y_4$: левая буква — кубит 1, как в лекциях и в `np.kron`; в Stim та же строка `stim.PauliString("XZIY")` действует на кубиты 0, 1, 2, 3 (кубит $j$ лекции — кубит $j - 1$ Stim). В Qiskit (задания 1–2) кубит 0 — младший (правый) бит строки исхода, а регистры в ключе счётов идут справа налево в порядке добавления. Деполяризующий шум на кубите — $X$, $Y$, $Z$ с вероятностью $p/3$ каждая (`DEPOLARIZE1(p)` в Stim), на паре кубитов после CNOT — 15 нетривиальных паули по $p/15$ (`DEPOLARIZE2(p)`), как в лекциях II.5–II.6.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите логическую ошибку кода повторения на 3 кубитах при независимых $X$-ошибках: $p_L = 3p^2 - 2p^3$;
+- запишите стабилизаторы и логические операторы кода Стина.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+from functools import reduce
+from itertools import combinations, product
+
+import numpy as np
+import matplotlib.pyplot as plt
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+from qiskit_aer import AerSimulator
+from qiskit_aer.noise import pauli_error
+import stim
+import pymatching
+
+rng = np.random.default_rng(2026)
+
+
+def new_seed():
+    """Зерно для Aer и Stim из общего генератора: run(..., seed_simulator=new_seed()), compile_sampler(seed=new_seed())."""
+    return int(rng.integers(2**31))
+
+
+I2 = np.eye(2, dtype=complex)
+X = np.array([[0, 1], [1, 0]], dtype=complex)
+Y = np.array([[0, -1j], [1j, 0]], dtype=complex)
+Z = np.array([[1, 0], [0, -1]], dtype=complex)
+PAULI = {"I": I2, "X": X, "Y": Y, "Z": Z}
+
+
+def pauli(s):
+    """Матрица паули-строки s ("XZI…"; левая буква — кубит 1, порядок np.kron)."""
+    return reduce(np.kron, [PAULI[c] for c in s])
+
+
+def single_qubit_errors(n, kinds="XYZ"):
+    """Строки I…I и все однокубитные паули заданных типов на n кубитах."""
+    out = ["I" * n]
+    for q in range(n):
+        for k in kinds:
+            out.append("I" * q + k + "I" * (n - q - 1))
+    return out
+
+
+def binom_sigma(pl, shots):
+    """Стандартная ошибка оценки вероятности pl по shots испытаниям (не меньше, чем при одном событии)."""
+    pl = np.asarray(pl, dtype=float)
+    return np.sqrt(np.maximum(pl * (1 - pl), 1 / shots) / shots)
+
+
+sim = AerSimulator()
+```
+
+## Задание 1. Код повторения в Qiskit
+
+Кодирование, канал $X$-ошибок с вероятностью $p$, измерение синдрома на вспомогательных кубитах, условная коррекция (`if_test`), декодирование.
+
+- $p_L(p)$ для $p\in[0;\,0{,}5]$ против теории.
+- *Контроль:* точка безубыточности $p = 1/2$.
+
+*Соглашения.* Функция `rep3_circuit` строит одну схему на 5 кубитах: данные — кубиты 0, 1, 2, вспомогательные — 3 (накапливает $Z_1Z_2$) и 4 ($Z_2Z_3$). Порядок: приготовление входа на кубите 0 (`logical` — `"0"`, `"1"`, `"+"` или `"-"`), кодирование (2.1) лекции II.5, канал на каждом кубите данных (`qc.append(pauli_error(...), [q])` — Aer принимает канал как инструкцию схемы), затем дополнительная детерминированная ошибка `flip` (например, `("X", 1)` — $X$ на кубите данных 1, т. е. $X_2$ лекции), измерение синдрома в регистр `syn` из 2 битов (`syn[0]` — $Z_1Z_2$, `syn[1]` — $Z_2Z_3$), условная коррекция `with qc.if_test((syn, значение)):`, декодирование (обратное кодирование) и измерение кубита 0 в базисе входа (для `"+"`, `"-"` — после $H$) в регистр `out` из 1 бита. Регистры добавляйте в порядке `syn`, `out`: ключ счётов — `"out syn"`, например `"0 11"`. Без ошибок `out` = 0 для входов `"0"`, `"+"` и 1 для `"1"`, `"-"`. Параметры `code` и `noise` понадобятся в задании 2: сразу предусмотрите `noise="X"` (канал $X$ с вероятностью $p$), `"Z"` и `"dep"` ($X$, $Y$, $Z$ по $p/3$) и `code="bit"` (код (2.1)); `code="phase"` — в задании 2.
+
+```{python}
+def rep3_circuit(p, logical="0", code="bit", noise="X", flip=None):
+    """Код повторения на 3 кубитах с измерением синдрома и условной коррекцией (см. соглашения)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def logical_error_rate(counts, logical):
+    """Доля запусков, где декодированный бит out не совпал с ожидаемым (ключ "out syn")."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+ps1 = np.linspace(0, 0.5, 11)
+shots1 = 4000
+# pl1[i] — оценка p_L при p = ps1[i] (вход "0", канал X, 4000 запусков на точку)
+# ВАШ КОД
+raise NotImplementedError
+
+pp = np.linspace(0, 0.5, 200)
+fig, ax = plt.subplots(figsize=(6.0, 3.8))
+ax.plot(pp, pp, "k:", label="без кода, $p_L = p$")
+ax.plot(pp, 3 * pp**2 - 2 * pp**3, "-", label="теория $3p^2 - 2p^3$")
+ax.errorbar(ps1, pl1, yerr=binom_sigma(pl1, shots1), fmt="o", ms=4, label=f"Aer, {shots1} запусков")
+ax.set_xlabel("вероятность $X$-ошибки на кубит $p$")
+ax.set_ylabel("логическая ошибка $p_L$")
+ax.legend(loc="upper left")
+plt.tight_layout()
+plt.show()
+for p, pl in zip(ps1, pl1):
+    print(f"p = {p:.2f}: p_L = {pl:.4f}")
+```
+
+**Проверка задания 1.** Схема на 5 кубитах с условными операциями; каждая одиночная $X$-ошибка даёт свой синдром (один и тот же при любом входе) и исправляется точно; $p_L(p)$ — в пределах статистики от $3p^2 - 2p^3$; при $p = 1/2$ код ни лучше, ни хуже, ниже — лучше.
+
+```{python}
+qc_chk = rep3_circuit(0.1)
+assert qc_chk.num_qubits == 5 and [r.name for r in qc_chk.cregs] == ["syn", "out"], "5 кубитов, регистры syn, out"
+assert qc_chk.count_ops().get("if_else", 0) >= 1, "нужна условная коррекция (if_test)"
+circs, keys = [], []
+for q in range(3):
+    for lg in ("0", "1", "+", "-"):
+        circs.append(rep3_circuit(0.0, lg, flip=("X", q)))
+        keys.append((q, lg))
+res_chk = sim.run(circs, shots=200, seed_simulator=new_seed()).result()
+syn_seen = {}
+for i, (q, lg) in enumerate(keys):
+    c = res_chk.get_counts(i)
+    assert logical_error_rate(c, lg) == 0, f"ошибка X на кубите данных {q} не исправлена (вход {lg}): {c}"
+    s = {k.split()[1] for k in c}
+    assert len(s) == 1, f"синдром не детерминирован: {c}"
+    syn_seen.setdefault(q, set()).update(s)
+assert all(len(v) == 1 for v in syn_seen.values()) and len({next(iter(v)) for v in syn_seen.values()}) == 3, syn_seen
+assert pl1[0] == 0
+sig = binom_sigma(3 * ps1**2 - 2 * ps1**3, shots1)
+assert np.all(np.abs(pl1 - (3 * ps1**2 - 2 * ps1**3)) < 4.5 * sig + 1e-3), np.round(pl1, 4)
+assert abs(pl1[-1] - 0.5) < 4 * binom_sigma(0.5, shots1), f"p = 1/2: p_L = {pl1[-1]:.4f}"
+assert np.all(pl1[1:-2] < ps1[1:-2]), "при p < 1/2 код должен быть выгоден"
+print(f"✓ задание 1: синдромы X1, X2, X3 — {[next(iter(syn_seen[q])) for q in range(3)]} (биты syn[1]syn[0]); "
+      f"p_L(0,1) = {pl1[2]:.4f}, p_L(0,5) = {pl1[-1]:.4f}")
+```
+
+## Задание 2. Ограничение кода повторения
+
+Тот же код при деполяризующем шуме: логическая ошибка по $Z$ не исправляется. Постройте код от фазовых ошибок и покажите симметричную картину.
+
+*Соглашения.* Добавьте в `rep3_circuit` вариант `code="phase"` — код (2.5) лекции II.5: $\lvert0_L\rangle = \lvert{+}{+}{+}\rangle$, проверки $X_1X_2$, $X_2X_3$ (схема синдрома та же, обрамлённая $H$ на данных), коррекция — $Z$ на указанном кубите, декодирование — $H^{\otimes3}$ и обратное кодирование. Логическую ошибку «по $X$» (переворот логического бита, $\bar X$ своего кода) видно на входе `"0"`, «по $Z$» — на входе `"+"`. Две серии, $p\in\{0{,}02;\ 0{,}05;\ 0{,}1;\ 0{,}15;\ 0{,}2;\ 0{,}3\}$, по 4000 запусков: (а) деполяризация `noise="dep"`, оба кода, оба входа; (б) чистая дефазировка `noise="Z"` — для каждого кода тот вход, на котором видна логическая ошибка от физических $Z$ (для кода (2.1) — $\bar Z$, вход `"+"`; для кода (2.5) физическая $Z_j$ переворачивает $\lvert{+}\rangle\leftrightarrow\lvert{-}\rangle$, это $\bar X$ — вход `"0"`).
+
+```{python}
+ps2 = np.array([0.02, 0.05, 0.1, 0.15, 0.2, 0.3])
+shots2 = 4000
+# pl2[(code, logical)][i] — доля ошибок при p = ps2[i], code ∈ {"bit", "phase"}, logical ∈ {"0", "+"}, noise="dep";
+# pl2z[code][i] — то же при noise="Z" (вход "+" для "bit", "0" для "phase")
+pl2, pl2z = {}, {}
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 3, figsize=(12.0, 3.6), sharey=True)
+for ax, code, title in zip(axs, ("bit", "phase"), ("деполяризация: код (2.1)", "деполяризация: код (2.5)")):
+    ax.plot(ps2, ps2, "k:", label="без кода, $p_L = p$")
+    ax.errorbar(ps2, pl2[(code, "0")], yerr=binom_sigma(pl2[(code, "0")], shots2), fmt="o-",
+                label="логическая $X$ (вход $|0\\rangle$)")
+    ax.errorbar(ps2, pl2[(code, "+")], yerr=binom_sigma(pl2[(code, "+")], shots2), fmt="s--",
+                label="логическая $Z$ (вход $|+\\rangle$)")
+    ax.set_title(title, fontsize=10)
+    ax.set_xlabel("вероятность деполяризации на кубит $p$")
+axs[2].plot(ps2, ps2, "k:", label="без кода, $p_L = p$")
+axs[2].errorbar(ps2, pl2z["bit"], yerr=binom_sigma(pl2z["bit"], shots2), fmt="^-", label="код (2.1): $\\bar Z$")
+axs[2].errorbar(ps2, pl2z["phase"], yerr=binom_sigma(pl2z["phase"], shots2), fmt="v--", label="код (2.5): $\\bar X$")
+axs[2].set_title("дефазировка ($Z$ с вероятностью $p$)", fontsize=10)
+axs[2].set_xlabel("вероятность $Z$-ошибки на кубит $p$")
+axs[2].legend(fontsize=8, loc="upper left")
+axs[0].set_ylabel("доля логических ошибок")
+axs[0].legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+for key, v in list(pl2.items()) + [(("Z-шум", c), v) for c, v in pl2z.items()]:
+    print(f"{key}: " + ", ".join(f"{x:.4f}" for x in v))
+```
+
+**Проверка задания 2.** При деполяризации переворот бита ($X$ или $Y$) на кубите происходит с вероятностью $q = 2p/3$, фазовая ошибка ($Z$ или $Y$) — тоже с $q$. «Свой» тип физических ошибок код исправляет — логическая $X$ своего кода: $3q^2 - 2q^3$; «чужой» тип проходит при нечётном числе ошибок — логическая $Z$: $\frac12(1 - (1 - 2q)^3)\approx 3q = 2p$. Деполяризация симметрична по $X$ и $Z$, поэтому оба кода ведут себя одинаково; разницу видно при дефазировке: код (2.1) — $3p - 6p^2 + 4p^3$ ((2.4) лекции II.5), код (2.5) — $3p^2 - 2p^3$.
+
+```{python}
+q2 = 2 * ps2 / 3
+own, other = 3 * q2**2 - 2 * q2**3, (1 - (1 - 2 * q2) ** 3) / 2
+for key, ref in ((("bit", "0"), own), (("bit", "+"), other), (("phase", "0"), own), (("phase", "+"), other)):
+    assert np.all(np.abs(pl2[key] - ref) < 4.5 * binom_sigma(ref, shots2) + 1e-3), (key, np.round(pl2[key], 4))
+assert np.all(pl2[("bit", "+")][:3] > ps2[:3]) and np.all(pl2[("phase", "+")][:3] > ps2[:3]), "чужой тип — хуже, чем без кода"
+for code, ref in (("bit", 3 * ps2 - 6 * ps2**2 + 4 * ps2**3), ("phase", 3 * ps2**2 - 2 * ps2**3)):
+    assert np.all(np.abs(pl2z[code] - ref) < 4.5 * binom_sigma(ref, shots2) + 1e-3), (code, np.round(pl2z[code], 4))
+r_bit = pl2[("bit", "+")][1] / ps2[1]
+print(f"✓ задание 2: p = 0,05 — код (2.1): X {pl2[('bit', '0')][1]:.4f}, Z {pl2[('bit', '+')][1]:.4f} (≈ {r_bit:.2f} p); "
+      f"код (2.5): X {pl2[('phase', '0')][1]:.4f}, Z {pl2[('phase', '+')][1]:.4f}; дефазировка p = 0,1: "
+      f"(2.1) {pl2z['bit'][2]:.4f}, (2.5) {pl2z['phase'][2]:.4f}")
+```
+
+## Задание 3. Условия Книлла–Лафламма
+
+Функция `kl_check(code_projector, errors)` проверяет $PE_a^\dagger E_bP = c_{ab}P$. Проверьте:
+
+- код повторения на 3 кубитах ($X$-ошибки, а потом все однокубитные ошибки);
+- код Шора на 9 кубитах;
+- код [[5,1,3]];
+- код Стина.
+
+Для кода Шора покажите вырожденность (матрица $c_{ab}$ не диагональна).
+
+*Соглашения.* Коды задаются списками генераторов-строк (`REP3`, `SHOR`, `FIVE`, `STEANE`) и логическими операторами (`*_XL`, `*_ZL`; для кода повторения и кода Шора не нужны). Для кода Стина возьмите генераторы в порядке (3.4) лекции II.6: сначала три $X$-проверки, потом три $Z$-проверки. `stab_projector(gens)` — проектор $\prod_i\frac12(I + g_i)$ на кодовое пространство. `kl_check(P, errors, tol)` принимает проектор и список матриц $E_a$ и возвращает пару `(ok, c)`: `ok` — выполнены ли условия, `c` — эрмитова матрица $c_{ab}$. Множество ошибок — тождественный оператор и все однокубитные паули (`single_qubit_errors(n)`), для первой проверки кода повторения — только $I$ и $X_j$. Подсказка: $P = VV^\dagger$, где столбцы $V$ — базис кодового пространства, и условие равносильно $V^\dagger E_a^\dagger E_bV = c_{ab}I_k$ — так на 9 кубитах быстрее, чем перемножать матрицы $512\times512$.
+
+```{python}
+# генераторы и логические операторы кодов (строки паули, левая буква — кубит 1)
+# ВАШ КОД
+raise NotImplementedError
+
+
+def stab_projector(gens):
+    """Проектор на общее собственное подпространство генераторов с собственными значениями +1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def kl_check(P, errors, tol=1e-9):
+    """Условия Книлла–Лафламма: (ok, c), где P E_a† E_b P = c_ab P для всех a, b."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# kl[name] = (ok, c) для пяти случаев: "rep3_X", "rep3_all", "shor", "five", "steane"
+kl = {}
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 2, figsize=(9.6, 4.0), gridspec_kw={"wspace": 0.35})
+for ax, name, title in zip(axs, ("shor", "steane"), ("код Шора: $c_{ab}$", "код Стина: $c_{ab}$")):
+    c = kl[name][1]
+    im = ax.imshow(c.real, cmap="RdBu_r", vmin=-1, vmax=1)
+    ax.set_xticks(range(0, len(c), 5))
+    ax.set_yticks(range(0, len(c), 5))
+    ax.set_title(title, fontsize=10)
+    ax.set_xlabel("$b$ (0 — $I$, далее $X_j, Y_j, Z_j$)")
+    ax.set_ylabel("$a$")
+fig.colorbar(im, ax=axs, shrink=0.8, label="Re $c_{ab}$")
+plt.show()
+for name, (ok, c) in kl.items():
+    print(f"{name:9s}: условия {'выполнены' if ok else 'нарушены'}; ранг c = {np.linalg.matrix_rank(c, tol=1e-6)} из {len(c)}; "
+          f"недиагональных элементов {np.sum(np.abs(c - np.diag(np.diag(c))) > 1e-9)}")
+```
+
+**Проверка задания 3.** Генераторы независимы и коммутируют, кодовое пространство двумерно, логические операторы коммутируют с генераторами и антикоммутируют между собой. Условия выполнены везде, кроме кода повторения со всеми однокубитными ошибками; у кода Шора $c_{ab}$ не диагональна (ошибки $Z_1$, $Z_2$, $Z_3$ действуют на коде одинаково), у [[5,1,3]] и кода Стина — $c = I$ (невырожденные коды).
+
+```{python}
+def commute(a, b):
+    return sum(x != "I" and y != "I" and x != y for x, y in zip(a, b)) % 2 == 0
+
+
+for name, gens, n in (("REP3", REP3, 3), ("SHOR", SHOR, 9), ("FIVE", FIVE, 5), ("STEANE", STEANE, 7)):
+    assert all(len(g) == n for g in gens) and len(gens) == n - 1, f"{name}: нужно {n - 1} генераторов длины {n}"
+    assert all(commute(a, b) for a, b in combinations(gens, 2)), f"{name}: генераторы не коммутируют"
+    assert abs(np.trace(stab_projector(gens)).real - 2) < 1e-8, f"{name}: кодовое пространство не двумерно (зависимые генераторы?)"
+for gens, xl, zl in ((FIVE, FIVE_XL, FIVE_ZL), (STEANE, STEANE_XL, STEANE_ZL)):
+    assert all(commute(g, xl) and commute(g, zl) for g in gens) and not commute(xl, zl)
+    P = stab_projector(gens)
+    assert np.allclose(P @ pauli(xl) @ P, pauli(xl) @ P) and np.linalg.norm(P @ pauli(xl) @ P - P) > 1, "X_L не логический"
+assert [set(g) - {"I"} for g in STEANE] == [{"X"}] * 3 + [{"Z"}] * 3, "STEANE: сначала три X-проверки, затем три Z-проверки"
+assert kl["rep3_X"][0] and not kl["rep3_all"][0], "код повторения: X-ошибки — да, все однокубитные — нет"
+assert kl["shor"][0] and kl["five"][0] and kl["steane"][0]
+for name, m in (("shor", 28), ("five", 16), ("steane", 22)):
+    c = kl[name][1]
+    assert c.shape == (m, m) and np.allclose(c, c.conj().T) and abs(c[0, 0] - 1) < 1e-9
+c_shor = kl["shor"][1]
+offdiag = np.abs(c_shor - np.diag(np.diag(c_shor))) > 1e-9
+assert offdiag.any(), "у кода Шора c_ab должна быть недиагональной"
+assert np.allclose(kl["five"][1], np.eye(16)) and np.allclose(kl["steane"][1], np.eye(22))
+print(f"✓ задание 3: условия КЛ — rep3(X) да, rep3(все) нет, Шор/[[5,1,3]]/Стин да; у кода Шора "
+      f"{offdiag.sum()} недиагональных c_ab, ранг {np.linalg.matrix_rank(c_shor, tol=1e-6)} из 28")
+```
+
+## Задание 4. Код Стина, модель code capacity
+
+Кодирование, измерение стабилизаторов (через Stim), декодирование по таблице синдромов при деполяризующем шуме на данных.
+
+- $p_L(p)$, аппроксимация $A\cdot p^2$.
+- Псевдопорог ($p_L = p$).
+
+*Постановка.* Чтобы одним запуском поймать логическую ошибку любого типа, свяжем закодированный кубит с идеальным «эталонным» кубитом в состояние Белла: $\frac1{\sqrt2}(\lvert0\rangle_{\text{эт}}\lvert0_L\rangle + \lvert1\rangle_{\text{эт}}\lvert1_L\rangle)$. Оно — собственное для $\bar Z Z_{\text{эт}}$ и $\bar X X_{\text{эт}}$ с собственными значениями $+1$; эти операторы коммутируют, и их можно измерить вместе: переворот первого означает логическую $X$- (или $Y$-) ошибку, второго — $Z$- (или $Y$-). Схема `code_capacity_circuit(gens, XL, ZL, encoder, p)` для кода на $n$ кубитах (данные — кубиты Stim $0\ldots n-1$, эталон — кубит $n$):
+
+1. `encoder` — схема Stim, переводящая $\lvert0\dots0\rangle$ в $\lvert0_L\rangle$; затем `H n` и управляемый $\bar X$ с эталона (`CX n j` для каждой буквы `X` строки `XL`; для `Y`, `Z` — `CY`, `CZ`);
+2. `DEPOLARIZE1(p)` на всех кубитах данных;
+3. идеальное измерение генераторов `MPP` с `DETECTOR rec[-1]` после каждого (детекторы $0\ldots n-k-1$ — синдром в порядке `gens`);
+4. `MPP` для $\bar Z Z_{\text{эт}}$ с `OBSERVABLE_INCLUDE(0)` и для $\bar X X_{\text{эт}}$ с `OBSERVABLE_INCLUDE(1)`.
+
+Табличный декодер: `lookup_table(gens, XL, ZL, wmax)` перебирает паули веса $\le$ `wmax` в порядке роста веса (при равном весе — сначала с меньшим числом $Y$) и для каждого ещё не занятого синдрома запоминает, какие наблюдаемые переворачивает исправление (наблюдаемая 0 — если исправление антикоммутирует с $\bar Z$, 1 — с $\bar X$). Синдром кодируется целым числом $\sum_i s_i2^i$. `decode_lookup(det, table)` возвращает предсказанные перевороты наблюдаемых (массив `(shots, 2)`), а логическая ошибка — это несовпадение предсказания с наблюдаемыми хотя бы в одном столбце. Для кода Стина `wmax = 2` (почему не хватает веса 1?). Правило «меньше $Y$» важно: синдром пары $X_aZ_b$ имеют и $Y_aZ_c$, $X_cY_b$ ($c$ — позиция с суммой столбцов $a$ и $b$), отличающиеся от $X_aZ_b$ на логический оператор; с этим правилом таблица совпадает с независимым исправлением $X$- и $Z$-частей кодом Хэмминга (лекция II.6, §3.3). В code capacity выбор безразличен (все варианты одного веса равновероятны), а в задании 5 — нет. Сэмплирование: `circuit.compile_detector_sampler(seed=new_seed()).sample(shots, separate_observables=True)`. $p$ — 12 точек от $0{,}005$ до $0{,}3$ (заданы ниже), по $2\cdot10^5$ испытаний; $A$ — подгонка $p_L = Ap^2$ по точкам $p\le0{,}02$, псевдопорог — интерполяцией $\log p_L - \log p$ между соседними точками разного знака.
+
+```{python}
+def steane_encoder():
+    """Схема Stim на кубитах 0…6: |0000000> → |0_L> кода Стина (генераторы STEANE)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def mpp_targets(s, extra=None):
+    """Цели MPP для паули-строки s (кубиты 0…n−1) и, если задано, extra = (буква, кубит)."""
+    terms = [(c, q) for q, c in enumerate(s) if c != "I"] + ([extra] if extra else [])
+    out = []
+    for i, (c, q) in enumerate(terms):
+        if i:
+            out.append(stim.target_combiner())
+        out.append({"X": stim.target_x, "Y": stim.target_y, "Z": stim.target_z}[c](q))
+    return out
+
+
+def code_capacity_circuit(gens, XL, ZL, encoder, p):
+    """Схема Stim: кодирование + Белл с эталоном, DEPOLARIZE1(p) на данных, идеальный синдром, две наблюдаемые."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def lookup_table(gens, XL, ZL, wmax):
+    """Словарь: синдром (int, бит i — генератор i) → перевороты наблюдаемых (f0, f1) от исправления мин. веса."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def decode_lookup(det, table):
+    """Предсказанные перевороты наблюдаемых (shots, 2) по синдромам det (shots, r); неизвестный синдром → (0, 0)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def logical_fail(pred, obs):
+    """Логическая ошибка в каждом испытании: предсказание не совпало с наблюдаемыми."""
+    return np.any(pred != obs, axis=1)
+
+
+ps4 = np.geomspace(0.005, 0.3, 12)
+shots4 = 200_000
+# table_steane — таблица декодера; pl4[i] — оценка p_L при p = ps4[i]; A4 — коэффициент A; pth4 — псевдопорог
+# ВАШ КОД
+raise NotImplementedError
+
+pp = np.geomspace(0.004, 0.35, 100)
+fig, ax = plt.subplots(figsize=(6.0, 3.8))
+ax.loglog(pp, pp, "k:", label="без кода, $p_L = p$")
+ax.loglog(pp, A4 * pp**2, "--", label=f"$Ap^2$, $A = {A4:.1f}$".replace(".", "{,}"))
+ax.errorbar(ps4, pl4, yerr=binom_sigma(pl4, shots4), fmt="o", ms=4, label="Stim, $2\\cdot10^5$ испытаний")
+ax.plot([pth4], [pth4], "k*", ms=10, label=f"псевдопорог {pth4:.3f}".replace(".", ","))
+ax.set_xlabel("вероятность деполяризации на кубит $p$")
+ax.set_ylabel("логическая ошибка $p_L$")
+ax.legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+print(f"синдромов в таблице: {len(table_steane)}; A = {A4:.2f}; псевдопорог {pth4:.4f}")
+for p, pl in zip(ps4, pl4):
+    print(f"p = {p:.4f}: p_L = {pl:.3e}")
+```
+
+**Проверка задания 4.** Кодер даёт $\lvert0_L\rangle$ (все генераторы и $\bar Z$ равны $+1$), без шума детекторы и наблюдаемые нулевые, таблица покрывает все 64 синдрома, исправляет любую однокубитную ошибку и все 42 пары $X_aZ_b$; $p_L(0{,}1)$ — в пределах статистики от точного значения (перебор всех $4^7$ паули), $A$ и псевдопорог близки к значениям лекции II.6, §3.3.
+
+```{python}
+ts = stim.TableauSimulator()
+ts.do_circuit(steane_encoder())
+assert all(ts.peek_observable_expectation(stim.PauliString(g)) == 1 for g in STEANE + [STEANE_ZL]), "кодер не даёт |0_L>"
+c0 = code_capacity_circuit(STEANE, STEANE_XL, STEANE_ZL, steane_encoder(), 0.0)
+assert c0.num_detectors == 6 and c0.num_observables == 2
+det0, obs0 = c0.compile_detector_sampler(seed=new_seed()).sample(100, separate_observables=True)
+assert not det0.any() and not obs0.any(), "без шума детекторы и наблюдаемые должны быть нулевыми"
+assert len(table_steane) == 64
+pairs_xz = ["".join("X" if j == a else "Z" if j == b else "I" for j in range(7)) for a in range(7) for b in range(7) if a != b]
+for e in single_qubit_errors(7)[1:] + pairs_xz:   # однокубитные ошибки и пары X_a Z_b: исправление без логической ошибки
+    E = stim.PauliString(e)
+    s = np.array([[not E.commutes(stim.PauliString(g)) for g in STEANE]])
+    true = np.array([[not E.commutes(stim.PauliString(STEANE_ZL)), not E.commutes(stim.PauliString(STEANE_XL))]])
+    assert not logical_fail(decode_lookup(s, table_steane), true)[0], f"ошибка {e} исправлена неверно"
+i01 = int(np.argmin(np.abs(ps4 - 0.1)))            # точка сетки p ≈ 0,0982
+exact = 0.11203                                      # точное p_L в ней (перебор всех 4^7 паули, таблица мин. веса)
+assert abs(ps4[i01] - 0.0982) < 1e-3
+assert abs(pl4[i01] - exact) < 5 * binom_sigma(exact, shots4), f"p_L({ps4[i01]:.4f}) = {pl4[i01]:.4f}"
+assert 14.5 < A4 < 18.5, f"A = {A4:.2f}"
+assert 0.077 < pth4 < 0.086, f"псевдопорог {pth4:.4f}"
+print(f"✓ задание 4: таблица на 64 синдрома; p_L({ps4[i01]:.4f}) = {pl4[i01]:.4f}; A = {A4:.1f}; псевдопорог {pth4:.4f}")
+```
+
+## Задание 5. Схемный шум
+
+Извлечение синдрома кода Стина с одним вспомогательным кубитом на стабилизатор; деполяризующий шум на всех гейтах (Stim).
+
+- Покажите, что $p_L\propto p$ (наклон 1 в log-log масштабе): одна ошибка на вспомогательном кубите распространяется на два кубита данных.
+- Исправьте схему (флаговые кубиты или извлечение по Стину) и получите наклон 2.
+
+*Постановка* (как в лекции II.6, §6 и II.8, §2.4). Данные — кубиты Stim 0–6, кодирование идеальное (`steane_encoder()` и Белл с эталоном — кубит 7, как в задании 4). Затем **один зашумлённый раунд** извлечения синдрома: для каждой $X$-проверки в порядке `STEANE` — вспомогательный кубит `RX`, `CX` со вспомогательного на 4 кубита данных по возрастанию номеров, `MX`; для каждой $Z$-проверки — `R`, `CX` с данных на вспомогательный, `M`. Шум — `DEPOLARIZE2(p)` после **каждого** CNOT (включая CNOT на флаги); приготовление и измерение вспомогательных кубитов идеальны. После него — **идеальный** раунд `MPP` (детекторы 0–5) и наблюдаемые, как в задании 4. Декодирование — только по идеальному раунду: так распространение ошибок отделено от ошибок самого синдрома (их учитывают повторными раундами, II.7).
+
+С флагами (`flags=True`; Чао и Рейхардт, лекция II.8, §2.4): у каждой проверки свой флаговый кубит; для $X$-проверки флаг в $\lvert0\rangle$ (`R`), CNOT вспомогательный → флаг после 1-го и после 3-го CNOT на данные, измерение `M`; для $Z$-проверки флаг в $\lvert+\rangle$ (`RX`), CNOT флаг → вспомогательный в тех же местах, измерение `MX`. Исходы флагов — детекторы 6–11 (по порядку проверок). `hook=True` вставляет без всякого другого шума ошибку `X_ERROR(1)` на вспомогательный кубит первой $X$-проверки после 2-го CNOT на данные — крючок из лекции II.6, §6.
+
+Декодер с флагами: если ни один флаг не сработал — таблица задания 4 по синдрому идеального раунда; если сработал — таблица «(флаги, синдром) → перевороты наблюдаемых», построенная по всем **одиночным** отказам схемы. Их удобно взять из модели ошибок детекторов: `circuit.detector_error_model()` перечисляет механизмы `error(вероятность) D… L…`; для каждой комбинации детекторов со сработавшим флагом выберите самый вероятный набор $L$. Наконец, `first_order_coefficient(circuit, decode, p)` — сумма вероятностей одиночных механизмов, которые декодер исправляет неверно, делённая на $p$: это $A_1$ в $p_L = A_1p + O(p^2)$.
+
+```{python}
+def steane_round_circuit(p, flags=False, hook=False):
+    """Код Стина: идеальное кодирование, один зашумлённый раунд синдрома (с флагами или без), идеальный раунд MPP."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def dem_single_faults(circuit):
+    """Одиночные механизмы модели ошибок детекторов: список (вероятность, массив детекторов 0/1, массив наблюдаемых 0/1)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def flag_table(circuit, n_syn=6):
+    """Таблица (все детекторы как int) → перевороты наблюдаемых для одиночных отказов со сработавшим флагом."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def decode_flags(det, table, ftable, n_syn=6):
+    """Без флагов — table по синдрому det[:, :n_syn]; если флаг сработал и комбинация есть в ftable — ftable."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def first_order_coefficient(circuit, decode, p):
+    """A_1 = (сумма вероятностей одиночных механизмов, исправленных неверно) / p; decode(det) → pred."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+ps5 = np.array([1e-3, 2e-3, 4e-3, 8e-3])
+shots5 = {False: 200_000, True: 1_000_000}
+# pl5[flags][i] — p_L при p = ps5[i]; A1[flags] — коэффициент первого порядка при p = 1e-3;
+# slope5[flags] — наклон log p_L от log p (МНК по четырём точкам)
+pl5, A1, slope5 = {}, {}, {}
+# ВАШ КОД
+raise NotImplementedError
+
+pp = np.geomspace(8e-4, 1e-2, 50)
+fig, ax = plt.subplots(figsize=(6.0, 3.8))
+ax.loglog(pp, pp, "k:", label="без кода, $p_L = p$")
+ax.errorbar(ps5, pl5[False], yerr=binom_sigma(pl5[False], shots5[False]), fmt="o-",
+            label=f"без флагов, наклон {slope5[False]:.2f}".replace(".", ","))
+ax.errorbar(ps5, pl5[True], yerr=binom_sigma(pl5[True], shots5[True]), fmt="s--",
+            label=f"с флагами, наклон {slope5[True]:.2f}".replace(".", ","))
+ax.set_xlabel("вероятность отказа CNOT $p$")
+ax.set_ylabel("логическая ошибка $p_L$")
+ax.legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+for fl in (False, True):
+    print(f"{'с флагами ' if fl else 'без флагов'}: A1 = {A1[fl]:.3f}, наклон {slope5[fl]:.2f}; p_L = "
+          + ", ".join(f"{v:.2e}" for v in pl5[fl]))
+```
+
+**Проверка задания 5.** Без шума всё детерминировано; крючок без флагов даёт логическую ошибку, с флагами — исправляется; $A_1$ без флагов — как в лекции ($48/15 = 3{,}2$), с флагами — 0; наклоны около 1 и около 2; $p_L$ с флагами при $p = 2\cdot10^{-3}$ — около $A_2p^2$ ($A_2 = 217$, лекция II.8).
+
+```{python}
+for fl in (False, True):
+    c0 = steane_round_circuit(0.0, flags=fl)
+    assert c0.num_detectors == (12 if fl else 6) and c0.num_observables == 2
+    assert c0.num_qubits == (20 if fl else 14), f"кубитов: {c0.num_qubits}"
+    n_cx = sum(len(inst.targets_copy()) // 2 for inst in c0.flattened() if inst.name == "CX")
+    assert n_cx == 9 + 7 + (36 if fl else 24), f"CNOT (вместе с 9 CNOT кодера и 7 CNOT Белла): {n_cx}"
+    d0, o0 = c0.compile_detector_sampler(seed=new_seed()).sample(200, separate_observables=True)
+    assert not d0.any() and not o0.any(), "без шума детекторы и наблюдаемые должны быть нулевыми"
+for fl in (False, True):
+    ch = steane_round_circuit(0.0, flags=fl, hook=True)
+    d1, o1 = ch.compile_detector_sampler(seed=new_seed()).sample(1, separate_observables=True)
+    ft = flag_table(steane_round_circuit(1e-3, flags=True)) if fl else {}
+    failed = logical_fail(decode_flags(d1, table_steane, ft), o1)[0]
+    assert failed != fl, "крючок: без флагов — логическая ошибка, с флагами — исправление"
+    if not fl:
+        hook_syn = d1[0, :6].astype(int).tolist()
+assert abs(A1[False] - 3.2) < 0.1, f"A1 без флагов = {A1[False]:.3f}"
+assert A1[True] < 1e-12, f"A1 с флагами = {A1[True]:.2e}: есть одиночные отказы, ведущие к логической ошибке"
+assert 0.85 < slope5[False] < 1.2 and 1.7 < slope5[True] < 2.3, slope5
+assert abs(pl5[False][0] / (3.2e-3) - 1) < 0.2, f"без флагов p_L(1e-3) = {pl5[False][0]:.2e}"
+assert abs(pl5[True][1] / (217 * 2e-3**2) - 1) < 0.2, f"с флагами p_L(2e-3) = {pl5[True][1]:.2e}"
+print(f"✓ задание 5: крючок — синдром {hook_syn} (как у X1); A1 = {A1[False]:.2f} без флагов, {A1[True]:.0f} с флагами; "
+      f"наклоны {slope5[False]:.2f} и {slope5[True]:.2f}")
+```
+
+## Задание 6. Код повторения большой дистанции
+
+Встроенная схема Stim `repetition_code:memory` с $d = 3\ldots15$, декодер PyMatching. Найдите порог по пересечению кривых.
+
+*Постановка.* `stim.Circuit.generated("repetition_code:memory", distance=d, rounds=d, after_clifford_depolarization=p, before_measure_flip_probability=p, after_reset_flip_probability=p)` — схемный шум одной силы $p$ на всех операциях; $p_L$ — доля испытаний, где предсказание PyMatching (`pymatching.Matching.from_detector_error_model(circuit.detector_error_model(decompose_errors=True))`, `decode_batch`) не совпало с наблюдаемой. $d\in\{3, 5, \ldots, 15\}$; $p$ — 9 точек от 0,03 до 0,12 (заданы ниже); по $2\cdot10^4$ испытаний (при $p = 0{,}03$ — $10^5$: там $p_L$ мала; в окрестности порога, $0{,}06\le p\le0{,}09$, — $5\cdot10^4$: там кривые почти сливаются). Порог — среднее точек пересечения кривых соседних дистанций (линейная интерполяция разности $p_L^{(d)} - p_L^{(d+2)}$ по $p$).
+
+```{python}
+ds6 = [3, 5, 7, 9, 11, 13, 15]
+ps6 = np.array([0.03, 0.05, 0.06, 0.07, 0.075, 0.08, 0.09, 0.10, 0.12])
+
+
+def rep_memory_pl(d, p, shots):
+    """p_L памяти на коде повторения дистанции d (rounds = d) при схемном шуме p, декодер PyMatching."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+shots6 = np.where(ps6 < 0.04, 100_000, np.where((ps6 >= 0.06) & (ps6 <= 0.09), 50_000, 20_000))
+# pl6[k, i] — p_L при d = ds6[k], p = ps6[i]; crossings[k] — пересечение кривых d = ds6[k] и ds6[k + 1]; pth6 — порог
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.4, 4.0))
+markers = "os^vD<>"
+for k, d in enumerate(ds6):
+    ax.errorbar(ps6, pl6[k], yerr=binom_sigma(pl6[k], shots6), fmt=markers[k] + "-", ms=4, label=f"$d = {d}$")
+ax.axvline(pth6, color="gray", lw=1, ls="--", label=f"порог ≈ {pth6:.3f}".replace(".", ","))
+ax.set_yscale("log")
+ax.set_xlabel("вероятность ошибки $p$ (все операции)")
+ax.set_ylabel("логическая ошибка за $d$ раундов $p_L$")
+ax.legend(fontsize=8, ncol=2, loc="lower right")
+plt.tight_layout()
+plt.show()
+print("пересечения соседних дистанций:", ", ".join(f"{x:.4f}" for x in crossings), f"; порог {pth6:.4f}")
+```
+
+**Проверка задания 6.** Ниже порога $p_L$ падает с ростом $d$, выше — растёт; пересечения кривых сосредоточены около одной точки.
+
+```{python}
+assert pl6.shape == (len(ds6), len(ps6))
+assert np.all(np.diff(pl6[:, 0]) <= 0) and pl6[-1, 0] < pl6[0, 0] / 50, "при p = 0,03 p_L должна быстро падать с d"
+assert np.all(np.diff(pl6[:, -1]) > 0), "при p = 0,12 p_L должна расти с d"
+assert len(crossings) == len(ds6) - 1 and np.ptp(crossings) < 0.02, np.round(crossings, 4)
+assert 0.065 < pth6 < 0.09, f"порог {pth6:.4f}"
+print(f"✓ задание 6: при p = 0,03 p_L от {pl6[0, 0]:.2e} (d = 3) до {pl6[-1, 0]:.1e} (d = 15); порог ≈ {pth6:.3f}")
+```
+
+## Дополнительное задание (*)
+
+Схема кодирования для кода [[5,1,3]]; сравнение с кодом Стина при одинаковом шуме по $p_L$ и по числу гейтов.
+
+*Постановка.* Кодер `five_encoder()` — схема Stim на кубитах 0–4, переводящая $\lvert00000\rangle$ в $\lvert0_L\rangle$ (генераторы `FIVE`, $\bar Z = Z^{\otimes5}$). Её можно вывести вручную или получить из `stim.Tableau.from_stabilizers(...)` и `.to_circuit(...)` (сравните методы `"elimination"` и `"graph_state"`) — и в любом случае посчитать двухкубитные гейты. Сравнение: (а) code capacity — `code_capacity_circuit` и `lookup_table(..., wmax=1)`, те же 12 точек $p$, что в задании 4; (б) «одинаковый шум» на кодировании — `DEPOLARIZE2(p)` после каждого двухкубитного гейта кодера и `DEPOLARIZE1(p)` после каждого однокубитного, затем тот же шум на данных и идеальный синдром, $p\in\{10^{-3}, 3\cdot10^{-3}, 10^{-2}\}$, по $10^6$ испытаний. Вспомогательная функция `noisy(circuit, p)` (дана) расставляет шум после гейтов кодера. Белловский эталон здесь не годится: $Z$-ошибка, возникшая в кодере до управляемого $\bar X$, перейдёт по CNOT на эталонный кубит и даст ложную логическую ошибку. Поэтому — две «памяти»: кодер $\lvert0_L\rangle$ с измерением $\bar Z$ (`MPP`, `OBSERVABLE_INCLUDE(0)`) и кодер $\lvert+_L\rangle$ с измерением $\bar X$; полная логическая ошибка $p_L\approx p_L^{(Z)} + p_L^{(X)}$. Кодеры обоих базисов для обоих кодов получите из `stim.Tableau.from_stabilizers(генераторы + [логический оператор]).to_circuit("graph_state")`; декодер — та же таблица (столбец 0 для $\bar Z$, 1 для $\bar X$).
+
+```{python}
+def noisy(circuit, p):
+    """Копия схемы: после каждого гейта — DEPOLARIZE1(p) (однокубитный) или DEPOLARIZE2(p) (двухкубитный)."""
+    out = stim.Circuit()
+    for inst in circuit.flattened():
+        out.append(inst)
+        t = [x.value for x in inst.targets_copy()]
+        if inst.name in ("CX", "CY", "CZ", "SWAP", "ISWAP", "CXSWAP", "SWAPCX", "XCX", "XCZ", "YCZ", "ZCY"):
+            out.append("DEPOLARIZE2", t, p)
+        elif stim.gate_data(inst.name).is_unitary:
+            out.append("DEPOLARIZE1", t, p)
+    return out
+
+
+def five_encoder():
+    """Схема Stim на кубитах 0…4: |00000> → |0_L> кода [[5,1,3]]."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def two_qubit_gates(circuit):
+    """Число двухкубитных гейтов схемы."""
+    return sum(len(inst.targets_copy()) // 2 for inst in circuit.flattened()
+               if stim.gate_data(inst.name).is_two_qubit_gate)
+
+
+# pl_five[i] — p_L кода [[5,1,3]] в code capacity при p = ps4[i]; A_five, pth_five — как A4, pth4;
+# pl_enc[name][j] — p_L с шумным кодером, name ∈ {"steane", "five"}, p = ps_enc[j]
+ps_enc = np.array([1e-3, 3e-3, 1e-2])
+shots_enc = 1_000_000
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 2, figsize=(10.0, 3.8))
+pp = np.geomspace(0.004, 0.35, 100)
+axs[0].loglog(pp, pp, "k:", label="без кода")
+axs[0].loglog(ps4, pl4, "o-", ms=4, label="Стин [[7,1,3]]")
+axs[0].loglog(ps4, pl_five, "s--", ms=4, label="[[5,1,3]]")
+axs[0].set_title("code capacity", fontsize=10)
+axs[0].set_xlabel("$p$")
+axs[0].set_ylabel("$p_L$")
+axs[0].legend(fontsize=8)
+axs[1].loglog(ps_enc, ps_enc, "k:", label="без кода")
+n2q = {name: two_qubit_gates(stim.Tableau.from_stabilizers([stim.PauliString(x) for x in g + [zl]]).to_circuit("graph_state"))
+       for name, (g, _, zl, _) in codes.items()}
+axs[1].loglog(ps_enc, pl_enc["steane"], "o-", label=f"Стин, {n2q['steane']} CZ в кодере")
+axs[1].loglog(ps_enc, pl_enc["five"], "s--", label=f"[[5,1,3]], {n2q['five']} CZ в кодере")
+axs[1].set_title("шумный кодер + шум данных: $p_L^{(Z)} + p_L^{(X)}$", fontsize=10)
+axs[1].set_xlabel("$p$")
+axs[1].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"[[5,1,3]]: A = {A_five:.2f}, псевдопорог {pth_five:.4f}; Стин: A = {A4:.2f}, псевдопорог {pth4:.4f}")
+print(f"двухкубитных гейтов в кодере |0_L>: Стин {two_qubit_gates(steane_encoder())} (вручную), {n2q['steane']} (graph_state); "
+      f"[[5,1,3]] {n2q['five']} (graph_state)")
+for name in pl_enc:
+    print(f"шумный кодер, {name}: " + ", ".join(f"{v:.2e}" for v in pl_enc[name]))
+```
+
+```{python}
+ts = stim.TableauSimulator()
+ts.do_circuit(five_encoder())
+assert all(ts.peek_observable_expectation(stim.PauliString(g)) == 1 for g in FIVE + [FIVE_ZL]), "кодер не даёт |0_L>"
+assert len(table_five) == 16
+assert 8.5 < A_five < 11 and 0.125 < pth_five < 0.15, (A_five, pth_five)
+assert np.all(pl_five[ps4 <= 0.1] < pl4[ps4 <= 0.1]), "в code capacity [[5,1,3]] лучше кода Стина"
+assert np.all(pl_enc["steane"] > ps_enc) and np.all(pl_enc["five"] > ps_enc), "неотказоустойчивый кодер: p_L > p"
+assert 0.5 < pl_enc["five"][0] / pl_enc["steane"][0] < 2
+print(f"✓ дополнительное задание: [[5,1,3]] — A = {A_five:.1f}, псевдопорог {pth_five:.3f}; шумный кодер при p = 1e-3: "
+      f"Стин {pl_enc['steane'][0]:.2e}, [[5,1,3]] {pl_enc['five'][0]:.2e}")
+```
+
+## Контрольные вопросы
+
+1. Почему измерение синдрома не разрушает закодированную информацию?
+2. Что такое вырожденный код? Почему вырожденность — преимущество?
+3. Почему неотказоустойчивое извлечение синдрома сводит на нет преимущество кода с $d = 3$?
+4. Что такое псевдопорог и чем он отличается от порога?
