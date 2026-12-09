@@ -1,0 +1,603 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР15_Непрерывные_переменные_GKP/решение.qmd, затем `labs.py build`.
+title: "ЛР15. Непрерывные переменные и GKP-код"
+jupyter: python3
+---
+
+**Лекции:** [II.9](../../Лекции/Часть_II/II.09_Непрерывные_переменные/лекция.qmd)–[II.10](../../Лекции/Часть_II/II.10_Бозонные_коды/лекция.qmd). **Стек:** QuTiP (`wigner`, `displace`, `squeeze`, `coherent`), NumPy, SciPy.
+
+**Цель:** освоить базовые CV-объекты и функцию Вигнера; построить приближённые GKP-состояния; сравнить моделирование в базисе Фока с гауссовой моделью шума смещений; увидеть пользу аналоговой информации синдрома. Работа прямо готовит к теме ВКР «Декодирование GKP-кодов».
+
+**Конвенция (зафиксировать в отчёте):** $\hbar = 1$, $[\hat x, \hat p] = i$, дисперсия квадратуры вакуума — $1/2$. Стабилизаторы квадратного GKP-кода — смещения на $2\sqrt\pi$ по $x$ и $p$.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Функции Вигнера, гауссова формализма и GKP-состояний после проверки перенесите в `qlib` (например, `qlib/cv.py`), а проверки — в `tests/` (см. общие положения практикума). Вся работа идёт около минуты в один поток (больше всего времени — функции Вигнера).
+
+**Соглашения.** $\hat x = (a + a^\dagger)/\sqrt2$, $\hat p = (a - a^\dagger)/(i\sqrt2)$ — это конвенция QuTiP по умолчанию (`qt.position`, `qt.momentum`, `qt.wigner(..., g=sqrt(2))`). Сжатие $S(r) = \exp[\frac r2(a^2 - a^{\dagger2})]$ (`qt.squeeze(N, r)`) сжимает $\hat x$: $\operatorname{Var}\hat x = e^{-2r}/2$. Вектор квадратур $\mathbf r = (x_1, p_1, x_2, p_2, \dots)$, ковариационная матрица $V_{ij} = \frac12\langle\{\Delta r_i, \Delta r_j\}\rangle$. Приближённые GKP-состояния $\lvert\tilde\mu\rangle\propto e^{-\Delta^2\hat n}\lvert\mu_L\rangle$, сжатие $S_{\text{дБ}} = -10\log_{10}\Delta^2$ (лекция II.10, (3.3)–(3.4)). Декодер одной моды округляет измеренное $x$ к ближайшему кратному $\sqrt\pi$, логический бит — чётность этого кратного.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- выведите ковариационную матрицу сжатого вакуума;
+- покажите, что ошибка декодирования одномодового GKP при гауссовом смещении $u\sim\mathcal N(0, \sigma^2)$ по одной квадратуре в первом приближении равна $P(\lvert u\rvert > \sqrt\pi/2) = \operatorname{erfc}\bigl(\sqrt\pi/(2\sqrt2\,\sigma)\bigr)$.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import time
+from math import comb, log10, pi, sqrt
+
+import numpy as np
+import matplotlib.pyplot as plt
+import qutip as qt
+from scipy.special import erfc
+from scipy.stats import norm
+
+rng = np.random.default_rng(2026)
+SP = sqrt(pi)
+
+# сетка фазового пространства для функций Вигнера: шаг h = 0,07
+xv = np.linspace(-7, 7, 201)
+hW = xv[1] - xv[0]
+
+# сетка по x для волновых функций (задания 3, 5, 6)
+xs = np.arange(-30, 30, 0.005)
+dxs = xs[1] - xs[0]
+
+
+def Omega(m):
+    """Симплектическая форма m мод в порядке (x1, p1, x2, p2, ...)."""
+    return np.kron(np.eye(m), np.array([[0.0, 1.0], [-1.0, 0.0]]))
+
+
+def hermite_functions(nmax, x):
+    """φ_n(x) = <x|n>, n = 0..nmax−1 (устойчивая рекурсия); массив nmax × len(x)."""
+    x = np.asarray(x, dtype=float)
+    out = np.zeros((nmax, x.size))
+    out[0] = np.pi ** -0.25 * np.exp(-x ** 2 / 2)
+    out[1] = np.sqrt(2) * x * out[0]
+    for n in range(1, nmax - 1):
+        out[n + 1] = np.sqrt(2 / (n + 1)) * x * out[n] - np.sqrt(n / (n + 1)) * out[n - 1]
+    return out
+
+
+NF = 220
+PHI = hermite_functions(NF, xs)          # φ_n на сетке xs, n < 220: ψ(x) = c @ PHI[:len(c)]
+
+
+def wigner_plot(ax, W, title, lim=5.0):
+    """Карта W(x, p) на сетке xv: красное — W > 0, синее — W < 0."""
+    m = 1 / np.pi
+    im = ax.pcolormesh(xv, xv, W, cmap="RdBu_r", vmin=-m, vmax=m, shading="auto", rasterized=True)
+    ax.set_xlim(-lim, lim)
+    ax.set_ylim(-lim, lim)
+    ax.set_aspect("equal")
+    ax.set_title(title, fontsize=10)
+    ax.set_xlabel("$x$")
+    return im
+```
+
+## Задание 1. Функции Вигнера
+
+Функции Вигнера когерентного, сжатого, теплового, cat-состояния (чётного и нечётного), состояния Фока $\lvert3\rangle$.
+
+- Проверьте сходимость по размерности Фока ($N = 40, 60, 80$).
+- Вычислите объём отрицательной части функции Вигнера и обсудите, у каких состояний он равен нулю и почему.
+
+*Соглашения.* Параметры: когерентное $\alpha = 1{,}5$; сжатый вакуум $r = 0{,}8$; тепловое $\bar n = 1{,}5$; кошки $\lvert C^\pm_\alpha\rangle\propto\lvert\alpha\rangle\pm\lvert-\alpha\rangle$ с $\alpha = 2$; Фока $\lvert3\rangle$. Функция Вигнера — `qt.wigner(состояние, xv, xv)` на сетке из подготовки (массив `W[i_p, i_x]`: строки — $p$, столбцы — $x$). Объём отрицательной части $\delta_W = \iint_{W<0}\lvert W\rvert\,dx\,dp$ (сумма по сетке, умноженная на $h^2$; шаг $h = 0{,}07$ даёт точность $\sim10^{-3}$).
+
+```{python}
+NAMES = ["когерентное", "сжатое", "тепловое", "чётная кошка", "нечётная кошка", "Фока |3⟩"]
+
+
+def make_states(N):
+    """Словарь имя → состояние QuTiP (вектор или матрица плотности) в пространстве N уровней Фока."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def neg_volume(W, h):
+    """δ_W = ∬_{W<0} |W| dx dp на сетке с шагом h."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# wig[N][имя] — функция Вигнера на сетке xv для N = 40, 60, 80;
+# conv_err[имя] = (max|W_40 − W_80|, max|W_60 − W_80|); delta_W[имя] — δ_W при N = 80
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(2, 3, figsize=(10, 6.8), sharex=True, sharey=True)
+for ax, name in zip(axs.flat, NAMES):
+    im = wigner_plot(ax, wig[80][name], f"{name}: $\\delta_W$ = {abs(delta_W[name]):.3f}".replace(".", ","))
+for ax in axs[:, 0]:
+    ax.set_ylabel("$p$")
+cb = fig.colorbar(im, ax=axs, shrink=0.8, ticks=[-1 / np.pi, 0, 1 / np.pi])
+cb.ax.set_yticklabels(["−1/π", "0", "1/π"])
+plt.show()
+print("состояние          max|W40−W80|  max|W60−W80|   δ_W     W(0,0)·π")
+i0 = len(xv) // 2
+for name in NAMES:
+    print(f"{name:16s}   {conv_err[name][0]:.1e}       {conv_err[name][1]:.1e}       {delta_W[name]:.4f}  {np.pi * wig[80][name][i0, i0]:+.4f}")
+```
+
+**Проверка задания 1.** Нормировка и маргиналы (у когерентного $\langle\hat x\rangle = \sqrt2\operatorname{Re}\alpha$, у сжатого $\operatorname{Var}x = e^{-2r}/2$); $W(0,0) = \pm1/\pi$ у кошек и $\lvert3\rangle$ (чётность); $\delta_W$ по таблице лекции II.9, §4.2 ($\lvert3\rangle$ — 0,4883, кошки $\alpha = 2$ — 0,294 и 0,295) и ноль у гауссовых; при $N = 60$ всё сошлось.
+
+```{python}
+assert set(wig[80]) == set(NAMES) and wig[80]["Фока |3⟩"].shape == (len(xv), len(xv))
+for name in NAMES:
+    W = wig[80][name]
+    assert abs(W.sum() * hW**2 - 1) < 2e-3, (name, W.sum() * hW**2)
+    assert conv_err[name][1] < 1e-5, (name, conv_err[name])
+marg_x = wig[80]["когерентное"].sum(0) * hW                      # ∫W dp — распределение x
+assert abs(np.sum(xv * marg_x) * hW - np.sqrt(2) * 1.5) < 1e-3
+marg_sq = wig[80]["сжатое"].sum(0) * hW
+assert abs(np.sum(xv**2 * marg_sq) * hW - np.exp(-1.6) / 2) < 1e-3
+for name, sgn in (("чётная кошка", 1), ("нечётная кошка", -1), ("Фока |3⟩", -1)):
+    assert abs(np.pi * wig[80][name][i0, i0] - sgn) < 1e-3, name
+assert abs(delta_W["Фока |3⟩"] - 0.4883) < 0.005
+assert abs(delta_W["чётная кошка"] - 0.294) < 0.005 and abs(delta_W["нечётная кошка"] - 0.295) < 0.005
+assert all(delta_W[n] < 1e-4 for n in ("когерентное", "сжатое", "тепловое")), delta_W
+assert max(conv_err[n][0] for n in NAMES) > 10 * max(conv_err[n][1] for n in NAMES), "N = 40 сходится хуже, чем 60"
+worst = max(NAMES, key=lambda n: conv_err[n][0])
+print(f"✓ задание 1: δ_W(|3⟩) = {delta_W['Фока |3⟩']:.4f}, кошки {delta_W['чётная кошка']:.3f} / "
+      f"{delta_W['нечётная кошка']:.3f}, гауссовы ≤ {max(delta_W[n] for n in NAMES[:3]):.0e}; "
+      f"хуже всего сходится «{worst}» (N = 40: {conv_err[worst][0]:.0e})")
+```
+
+## Задание 2. Гауссов формализм своими руками
+
+Ковариационная матрица сжатого теплового состояния; светоделитель как симплектическое преобразование.
+
+- Проверьте принцип неопределённости $V + i\Omega/2\ge0$.
+- Сверьте с моментами, вычисленными в QuTiP.
+
+*Соглашения.* Сжатое тепловое — $S(r)\rho_{\text{th}}(\bar n)S^\dagger(r)$. Светоделитель $U = e^{\theta(a^\dagger b - ab^\dagger)}$ (лекция II.9, табл. §3.2). Для сверки возьмите две моды по $N = 30$ уровней: мода 1 — сжатое тепловое с $r = 0{,}6$, $\bar n = 0{,}2$; мода 2 — когерентное с $\alpha = 0{,}5 + 0{,}3i$; светоделитель с $\theta = 0{,}4$. Затем покажите, что 50:50 светоделитель ($\theta = \pi/4$) на $x$-сжатом и $p$-сжатом вакуумах с одинаковым $r = 0{,}5$ даёт двухмодовое сжатое состояние: $V_{\text{TMSV}} = \frac12\begin{pmatrix}\cosh2r\,I & \sinh2r\,Z\\ \sinh2r\,Z & \cosh2r\,I\end{pmatrix}$ с точностью до знака $r$ (только гауссов формализм).
+
+```{python}
+def cov_squeezed_thermal(r, nbar):
+    """V сжатого теплового состояния S(r) ρ_th(n̄) S†(r) (2×2)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def beamsplitter(theta):
+    """Симплектическая матрица светоделителя e^{θ(a†b − ab†)} в порядке (x1, p1, x2, p2)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def is_physical(V, tol=1e-9):
+    """True, если V + iΩ/2 ⪰ 0."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def moments_qutip(rho, quads):
+    """(d, V) по состоянию QuTiP и списку операторов квадратур."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+NG, th = 30, 0.4
+# d_in, V_in — моменты входного двухмодового состояния (по формулам, без QuTiP);
+# d_th, V_th — после светоделителя по гауссовому формализму; d_qt, V_qt — моменты из QuTiP
+# V_tmsv_bs — 50:50 светоделитель на x- и p-сжатых вакуумах (r = 0,5), гауссов формализм
+# ВАШ КОД
+raise NotImplementedError
+
+print("V после светоделителя (гауссов формализм):\n", np.round(V_th, 4))
+print(f"max|V_QuTiP − V_теор| = {np.abs(V_qt - V_th).max():.1e}, max|d_QuTiP − d_теор| = {np.abs(d_qt - d_th).max():.1e}")
+nu = np.abs(np.linalg.eigvals(1j * Omega(2) @ V_th))
+print("симплектические собственные значения:", np.round(np.sort(nu), 4))
+print("50:50 на x- и p-сжатых вакуумах:\n", np.round(V_tmsv_bs, 4))
+```
+
+**Проверка задания 2.** Формула для сжатого теплового (по моментам QuTiP), $S\Omega S^{\mathsf T} = \Omega$, моменты после светоделителя совпадают с QuTiP, неравенство $V + i\Omega/2\ge0$ различает физичные и нефизичные матрицы, 50:50 даёт двухмодовое сжатие.
+
+```{python}
+for r_, nb_ in ((0.6, 0.2), (1.0, 0.0), (0.3, 2.0)):
+    Sq = qt.squeeze(80, r_)
+    _, V1 = moments_qutip(Sq * qt.thermal_dm(80, nb_) * Sq.dag(), [qt.position(80), qt.momentum(80)])
+    assert np.allclose(V1, cov_squeezed_thermal(r_, nb_), atol=1e-4), (r_, nb_, V1)
+    assert is_physical(cov_squeezed_thermal(r_, nb_))
+for t_ in (0.0, 0.4, np.pi / 4, 1.3):
+    B = beamsplitter(t_)
+    assert np.allclose(B @ Omega(2) @ B.T, Omega(2))
+assert np.allclose(beamsplitter(0.0), np.eye(4))
+assert np.abs(V_qt - V_th).max() < 1e-4 and np.abs(d_qt - d_th).max() < 1e-4, (np.abs(V_qt - V_th).max(), np.abs(d_qt - d_th).max())
+assert not np.allclose(V_th, V_in, atol=1e-3), "светоделитель должен перемешать моды"
+assert is_physical(V_th) and not is_physical(np.diag([0.2, 0.5])) and not is_physical(np.diag([0.2, 0.5, 0.5, 0.5]))
+assert not is_physical(cov_squeezed_thermal(0.6, 0.2) * 0.4) and is_physical(np.eye(2) / 2)
+assert np.allclose(sorted(nu), [0.5, 0.5, 0.7, 0.7], atol=1e-9), nu      # ν (парами ±) сохраняются: n̄ + 1/2 и 1/2
+ch, sh = np.cosh(2 * r5) / 2, np.sinh(2 * r5) / 2
+ok = any(np.allclose(V_tmsv_bs, np.block([[ch * np.eye(2), s * sh * np.diag([1, -1])], [s * sh * np.diag([1, -1]), ch * np.eye(2)]]))
+         for s in (1, -1))
+assert ok, np.round(V_tmsv_bs, 4)
+print(f"✓ задание 2: QuTiP и гауссов формализм совпали до {max(np.abs(V_qt - V_th).max(), np.abs(d_qt - d_th).max()):.0e}; "
+      f"ν = {np.round(sorted(nu), 4).tolist()}; 50:50 даёт TMSV")
+```
+
+## Задание 3. Приближённые GKP-состояния
+
+Приближённые GKP-состояния в базисе Фока ($N\approx100$–$150$) для $\Delta$, соответствующих 6, 8, 10, 12 дБ.
+
+- Функции Вигнера.
+- Среднее число фотонов.
+- Ожидания стабилизаторов $\langle\exp(i2\sqrt\pi\hat p)\rangle$ и $\langle\exp(-i2\sqrt\pi\hat x)\rangle$.
+- Проверьте сходимость по $N$.
+
+*Соглашения.* `gkp_fock(mu, Delta, N)` — нормированный вектор коэффициентов Фока $\lvert\tilde\mu\rangle$, $\mu\in\{0, 1\}$: $\langle n|\tilde\mu\rangle\propto e^{-\Delta^2n}\sum_s\varphi_n\bigl((2s+\mu)\sqrt\pi\bigr)$, функции Эрмита $\varphi_n$ — `hermite_functions` из подготовки (достаточно $\lvert s\rvert\le12$). Стабилизаторы — смещения на $2\sqrt\pi$, их ожидания вещественны и не зависят от знака показателя: $\langle e^{\pm i2\sqrt\pi\hat x}\rangle$ ($\equiv\langle S_p\rangle$) и $\langle e^{\pm i2\sqrt\pi\hat p}\rangle$ ($\equiv\langle S_x\rangle$). Удобно считать их по волновой функции $\psi(x) = \sum_nc_n\varphi_n(x)$ на сетке `xs`: $\langle S_p\rangle = \int\lvert\psi\rvert^2e^{i2\sqrt\pi x}dx$, $\langle S_x\rangle = \int\psi^*(x)\psi(x - 2\sqrt\pi)dx$ (или через `qt.displace` в пространстве большей размерности). Сходимость: $1 - \lvert\langle\psi_N|\psi_{220}\rangle\rvert^2$ при $N = 60, 100, 150$. Функция Вигнера при $N = 150$ — `qt.wigner(qt.Qobj(c), xv, xv)`, несколько секунд на состояние (метод `"laguerre"` на таких плотных состояниях в разы медленнее).
+
+```{python}
+def gkp_fock(mu, Delta, N=150):
+    """Нормированные коэффициенты Фока приближённого GKP-состояния |μ~> (numpy, длина N)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+DBS = (6, 8, 10, 12)
+# gkp[db] — словарь: "Delta", "nbar" (среднее число фотонов), "Sp" = <e^{i2√π x}>, "Sx" = <e^{−i2√π p}>
+# для |0~> при N = 150; conv[db][N] — 1 − |<ψ_N|ψ_220>|² для N = 60, 100, 150
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 4, figsize=(12, 3.4), sharey=True)
+for ax, db in zip(axs, DBS):
+    W = qt.wigner(qt.Qobj(gkp_fock(0, gkp[db]["Delta"], 150)), xv, xv)
+    im = wigner_plot(ax, W, f"$|\\tilde 0\\rangle$, {db} дБ", lim=6)
+    ax.set_xticks([-2 * SP, 0, 2 * SP], ["$-2\\sqrt{\\pi}$", "0", "$2\\sqrt{\\pi}$"])
+axs[0].set_ylabel("$p$")
+cb = fig.colorbar(im, ax=axs, shrink=0.8, ticks=[-1 / np.pi, 0, 1 / np.pi])
+cb.ax.set_yticklabels(["−1/π", "0", "1/π"])
+plt.show()
+print("дБ    Δ       n̄      1/(2Δ²)−1/2   <S_p>    <S_x>    e^(−πΔ²)   1−F: N=60     N=100     N=150")
+for db in DBS:
+    g = gkp[db]
+    print(f"{db:2d}  {g['Delta']:.4f}  {g['nbar']:.3f}   {1 / (2 * g['Delta']**2) - 0.5:.3f}       {g['Sp']:.4f}   {g['Sx']:.4f}   "
+          f"{np.exp(-pi * g['Delta']**2):.4f}     {conv[db][60]:.1e}   {conv[db][100]:.1e}   {conv[db][150]:.1e}")
+```
+
+**Проверка задания 3.** Таблица лекции II.10, §3.3 (при 10–12 дБ — формулы (3.4): $\bar n\approx\frac1{2\Delta^2} - \frac12$, $\langle S_x\rangle\approx\langle S_p\rangle\approx e^{-\pi\Delta^2}$; при 6 дБ $\langle S_x\rangle\ne\langle S_p\rangle$), ортогональность $\lvert\tilde0\rangle$ и $\lvert\tilde1\rangle$, сходимость при $N = 150$.
+
+```{python}
+lect = {6: (1.069, 0.4588, 0.3869), 8: (2.474, 0.6087, 0.5922), 10: (4.487, 0.7306, 0.7295), 12: (7.434, 0.8202, 0.8202)}
+for db in DBS:
+    g = gkp[db]
+    assert abs(g["Delta"] - 10 ** (-db / 20)) < 1e-12
+    assert abs(g["nbar"] - lect[db][0]) < 0.01 and abs(g["Sp"] - lect[db][1]) < 2e-3 and abs(g["Sx"] - lect[db][2]) < 2e-3, (db, g)
+    assert conv[db][150] < 1e-6 and conv[db][60] > conv[db][150], (db, conv[db])
+for db in (10, 12):
+    g = gkp[db]
+    assert abs(g["nbar"] - (1 / (2 * g["Delta"]**2) - 0.5)) < 0.02 and abs(g["Sp"] / np.exp(-pi * g["Delta"]**2) - 1) < 2e-3
+assert gkp[6]["Sp"] - gkp[6]["Sx"] > 0.05
+c0, c1 = gkp_fock(0, gkp[10]["Delta"]), gkp_fock(1, gkp[10]["Delta"])
+assert abs(np.dot(c0, c1)) < 2e-3 and abs(np.linalg.norm(c1) - 1) < 1e-12
+assert np.allclose(c0[1::2], 0, atol=1e-12)                          # |0~> чётно по x: только чётные n
+assert np.all(np.isreal(c0))
+print(f"✓ задание 3: n̄ = {', '.join(f'{gkp[d]['nbar']:.2f}' for d in DBS)} при 6/8/10/12 дБ; "
+      f"<S_p> − <S_x> при 6 дБ = {gkp[6]['Sp'] - gkp[6]['Sx']:.3f}; 1 − F(N = 150) ≤ {max(conv[d][150] for d in DBS):.0e}")
+```
+
+## Задание 4. Одномодовый GKP при гауссовом шуме (Монте-Карло)
+
+Смещение $u\sim\mathcal N(0, \sigma^2)$, декодирование округлением к ближайшей точке решётки.
+
+- Логическая ошибка от $\sigma$: точная (с учётом «перескоков» через период), приближённая erfc и Монте-Карло.
+
+*Соглашения.* `p_err_exact(sigma)` — сумма по ячейкам нечётных кратных $\sqrt\pi$ ($\lvert k\rvert\le60$ более чем достаточно), `p_err_erfc(sigma)`, `decode_bit(x)` — чётность ближайшего кратного $\sqrt\pi$ (массив 0/1). Монте-Карло — $2\cdot10^5$ испытаний на каждое $\sigma$ из сетки `sigmas`.
+
+```{python}
+def p_err_exact(sigma):
+    """P(u ~ N(0, σ²) ближе к нечётному кратному √π)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def p_err_erfc(sigma):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def decode_bit(x):
+    """Чётность ближайшего к x кратного √π (0 или 1)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+sigmas = np.array([0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 1.2])
+SHOTS4 = 200_000
+# pe_exact[i], pe_erfc[i], pe_mc[i] — три оценки при sigmas[i]
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 2, figsize=(10, 3.7))
+axs[0].semilogy(sigmas, pe_exact, "-", color="k", lw=1.2, label="точная (сумма по ячейкам)")
+axs[0].semilogy(sigmas, pe_erfc, "--", color="C1", label="erfc")
+err_mc = np.sqrt(pe_mc * (1 - pe_mc) / SHOTS4)
+axs[0].errorbar(sigmas, pe_mc, yerr=[np.minimum(err_mc, 0.7 * pe_mc), err_mc], fmt="o", ms=4, mfc="none", color="C0", label="Монте-Карло, $2\\cdot10^5$")
+axs[0].set_xlabel("$\\sigma$")
+axs[0].set_ylabel("логическая ошибка")
+axs[0].legend(fontsize=8, loc="lower right")
+axs[1].plot(sigmas, pe_erfc / pe_exact, "s-", color="C1", ms=4)
+axs[1].axhline(1, color="gray", lw=0.8)
+axs[1].set_xlabel("$\\sigma$")
+axs[1].set_ylabel("erfc / точная")
+plt.tight_layout()
+plt.show()
+for s, a, b, c in zip(sigmas, pe_exact, pe_erfc, pe_mc):
+    print(f"σ = {s:.2f}: точная {a:.4e}, erfc {b:.4e}, МК {c:.4e}")
+```
+
+**Проверка задания 4.** Таблица лекции II.10, §3.4 ($\sigma = 0{,}3$: $3{,}136\cdot10^{-3}$; $\sigma = 0{,}8$: erfc/точная $\approx1{,}003$); erfc — верхняя оценка; Монте-Карло в пределах $5\sigma$ от точной; при $\sigma\to\infty$ ошибка $\to1/2$.
+
+```{python}
+assert abs(p_err_exact(0.3) - 3.136e-3) < 2e-6 and abs(p_err_exact(0.5) - 7.632e-2) < 2e-5
+assert np.all(pe_exact <= pe_erfc + 1e-15)
+assert 1.001 < p_err_erfc(0.8) / p_err_exact(0.8) < 1.01
+assert np.all(np.abs(pe_mc - pe_exact) < 5 * np.sqrt(pe_exact / SHOTS4) + 1e-5), np.round((pe_mc - pe_exact) / np.sqrt(pe_exact / SHOTS4), 1)
+assert abs(p_err_exact(5.0) - 0.5) < 1e-3 and p_err_erfc(5.0) > 0.85
+assert np.array_equal(decode_bit(np.array([0.1, 0.9, 1.6, 2.4, -0.9, -2.0]) * SP), [0, 1, 0, 0, 1, 0])
+print(f"✓ задание 4: P(σ = 0,3) = {p_err_exact(0.3):.4e}; erfc/точная при σ = 0,8 — {p_err_erfc(0.8) / p_err_exact(0.8):.4f}, "
+      f"при σ = 1,2 — {pe_erfc[-1] / pe_exact[-1]:.2f}; МК совпал с точной")
+```
+
+## Задание 5. Конечное сжатие + шум
+
+Сравните два подхода:
+
+- (а) моделирование в базисе Фока: приближённое GKP-состояние → канал смещений → распределение квадратуры (через функции Эрмита или маргиналы функции Вигнера) → вероятность ошибки;
+- (б) гауссова модель с эффективной дисперсией $\sigma_{\text{eff}}^2 = \sigma^2 + (\text{вклад конечного сжатия})$.
+
+При каких параметрах гауссова модель адекватна?
+
+*Соглашения.* Состояние $\lvert\tilde0\rangle$ (`gkp_fock`, $N = 150$), шум — смещение по $x$ на $u\sim\mathcal N(0,\sigma^2)$, измерение $\hat x$ и `decode_bit`. В (а) распределение $\lvert\psi(x)\rvert^2$ на сетке `xs` свёрнуто с $\mathcal N(0, \sigma^2)$ (при $\sigma = 0$ — без свёртки). Вклад конечного сжатия в (б) выведите сами из дисперсии одного пика. Сетка: 6, 8, 10, 12 дБ × $\sigma = 0;\ 0{,}2;\ 0{,}3;\ 0{,}4$.
+
+```{python}
+def p_err_density(prob_x, sigma, scale=1.0):
+    """Ошибка декодирования по распределению x на сетке xs: свёртка с N(0, σ²), деление x на scale, decode_bit."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def sigma2_finite_squeezing(Delta):
+    """Вклад конечного сжатия в эффективную дисперсию гауссовой модели."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+SIG5 = (0.0, 0.2, 0.3, 0.4)
+# p_fock[i, j], p_gauss[i, j] — ошибка (а) и (б) при DBS[i], SIG5[j]
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.2, 3.8))
+for i, (db, mk) in enumerate(zip(DBS, "os^D")):
+    l, = ax.semilogy(SIG5, p_fock[i], mk, ms=6, mfc="none", label=f"{db} дБ, базис Фока")
+    ax.semilogy(SIG5, p_gauss[i], "-", color=l.get_color(), lw=1)
+ax.set_xlabel("$\\sigma$ (внешний шум)")
+ax.set_ylabel("логическая ошибка")
+ax.set_title("точки — базис Фока, линии — гауссова модель $\\sigma^2_{\\rm eff}$", fontsize=10)
+ax.legend(fontsize=8, loc="lower right")
+plt.tight_layout()
+plt.show()
+print("дБ   σ     базис Фока   гауссова модель   отношение")
+for i, db in enumerate(DBS):
+    for j, s in enumerate(SIG5):
+        print(f"{db:2d}   {s:.1f}   {p_fock[i, j]:.4e}   {p_gauss[i, j]:.4e}        {p_fock[i, j] / p_gauss[i, j]:.3f}")
+```
+
+**Проверка задания 5.** Гауссова модель совпадает с расчётом в базисе Фока в пределах 6 % во всей сетке (лекция II.10, §3.5) и чуть завышает ошибку; при $\sigma = 0$, 10 дБ ошибка $\approx7\cdot10^{-5}$; модель без вклада сжатия ошибается на порядки.
+
+```{python}
+ratio5 = p_fock / p_gauss
+assert np.all(p_fock > 0) and np.all(np.diff(p_fock, axis=1) > 0) and np.all(np.diff(p_fock, axis=0) < 0)
+assert 0.93 < ratio5.min() and ratio5.max() < 1.0, np.round(ratio5, 3)
+assert abs(p_fock[2, 0] - 7.16e-5) < 3e-6, p_fock[2, 0]
+assert abs(p_err_density(np.abs(gkp_fock(0, gkp[10]["Delta"]) @ PHI[:150]) ** 2, 0.2) / p_err_exact(0.2) - 1) > 0.3
+assert abs(sigma2_finite_squeezing(0.5) - 0.125) < 0.02
+print(f"✓ задание 5: отношение Фок/гауссова модель от {ratio5.min():.3f} до {ratio5.max():.3f}; "
+      f"10 дБ без шума — {p_fock[2, 0]:.2e}")
+```
+
+## Задание 6. Потери
+
+Канал чистых потерь с пропусканием $\eta\in[0{,}9;\ 0{,}99]$ на GKP-состоянии в QuTiP. Сравните логическую ошибку с гауссовой моделью шума смещений (сведение потерь к гауссову шуму — по Noh, Albert, Jiang 2019; эффективную дисперсию выведите сами).
+
+*Соглашения.* $\lvert\tilde0\rangle$ при 10 дБ, $N = 150$. Канал потерь — операторы Крауса $K_k = \sum_n\sqrt{\binom nk\eta^{n-k}(1-\eta)^k}\,\lvert n-k\rangle\langle n\rvert$ (лекция II.9, (5.3)); сверьте с `qt.mesolve` (оператор скачка $\sqrt\kappa a$, время $t = -\ln\eta/\kappa$) на одном $\eta$ при $N = 100$. Потери сжимают решётку в $\sqrt\eta$ раз, поэтому результат измерения $\hat x$ перед декодированием делят на $\sqrt\eta$ (`p_err_density(..., scale=sqrt(eta))`). Распределение $\hat x$ для смешанного состояния: $\langle x|\rho|x\rangle = \sum_{mn}\rho_{mn}\varphi_m(x)\varphi_n(x)$. Гауссова модель: $\sigma_{\text{eff}}^2 = \Delta^2/2 + \sigma^2_{\text{loss}}(\eta)$. Сравните и с моделью «потери + усиление» (II.9, (5.6)).
+
+```{python}
+def loss_channel(rho, eta):
+    """Канал потерь η на матрице плотности rho (numpy N×N) операторами Крауса."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def x_density(rho):
+    """<x|rho|x> на сетке xs."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def sigma2_loss(eta):
+    """Дисперсия гауссова шума, эквивалентного потерям η при делении результата измерения на √η."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+etas = np.array([0.90, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.99])
+D10 = gkp[10]["Delta"]
+# pl_fock[i] — ошибка в базисе Фока при etas[i]; pl_gauss[i] — гауссова модель Δ²/2 + σ²_loss;
+# pl_amp[i] — модель «потери + усиление» с σ² = (1−η)/η; td_me — следовое расстояние между Краусом и mesolve при η = 0,95, N = 100
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.2, 3.8))
+ax.semilogy(etas, pl_fock, "o", ms=6, mfc="none", label="базис Фока (Краус), 10 дБ")
+ax.semilogy(etas, pl_gauss, "-", label="гауссова модель $\\Delta^2/2 + \\sigma^2_{\\rm loss}$")
+ax.semilogy(etas, pl_amp, "--", label="потери + усиление, $(1-\\eta)/\\eta$")
+ax.set_xlabel("пропускание $\\eta$")
+ax.set_ylabel("логическая ошибка")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"Краус против mesolve (η = 0,95, N = 100): следовое расстояние {td_me:.1e}")
+for e, a, b, c in zip(etas, pl_fock, pl_gauss, pl_amp):
+    print(f"η = {e:.2f}: Фок {a:.4e}, гауссова {b:.4e} (отношение {a / b:.3f}), с усилением {c:.4e}")
+```
+
+**Проверка задания 6.** Канал сохраняет след и совпадает с `mesolve`; $\sigma^2_{\text{loss}}$ согласуется с лекцией II.9, (5.3); расчёт в базисе Фока совпадает с гауссовой моделью в пределах 5 % (лекция II.10, §3.6: $\eta = 0{,}95$ — $1{,}35\cdot10^{-3}$); модель с усилением даёт заметно большую ошибку.
+
+```{python}
+r_test = loss_channel(rho10, 0.9)
+assert abs(np.trace(r_test) - 1) < 1e-8 and np.allclose(r_test, r_test.T.conj())
+assert np.allclose(loss_channel(rho10, 1.0), rho10)
+assert td_me < 1e-6, td_me
+nb10 = np.sum(np.arange(150) * c10**2)
+assert abs(np.sum(np.arange(150) * np.diag(r_test).real) - 0.9 * nb10) < 1e-6        # <n> → η<n>
+assert abs(sigma2_loss(0.8) - 0.125) < 1e-12
+ratio6 = pl_fock / pl_gauss
+assert np.all(np.abs(ratio6 - 1) < 0.05), np.round(ratio6, 3)
+assert abs(pl_fock[3] - 1.354e-3) < 5e-5, pl_fock[3]
+assert np.all(np.diff(pl_fock) < 0) and np.all(pl_amp > 1.5 * pl_gauss)
+print(f"✓ задание 6: Фок/гауссова модель от {ratio6.min():.3f} до {ratio6.max():.3f}; η = 0,95 — {pl_fock[3]:.3e}; "
+      f"Краус = mesolve (расстояние {td_me:.0e})")
+```
+
+## Задание 7. Аналоговая информация
+
+Конкатенация «GKP + код повторения на 3 модах» в гауссовой модели шума (чистый Монте-Карло, без базиса Фока). Сравните:
+
+- (а) жёсткое декодирование: голосование по округлённым битам;
+- (б) мягкое декодирование: правдоподобие с учётом расстояния до границы ячейки (Fukui et al. 2017).
+
+Постройте логическую ошибку от $\sigma$ для обоих случаев.
+
+*Соглашения.* Логический 0 в трёх модах; каждая получает сдвиг $u_i\sim\mathcal N(0, \sigma^2)$; измерены $x_i = u_i$. Мягкий декодер выбирает бит $b$, максимизирующий $\prod_iL(b\mid x_i)$, $L(b\mid x) = \sum_k\exp\bigl[-(x - (2k+b)\sqrt\pi)^2/(2\sigma^2)\bigr]$ (лекция II.10, (4.1)). $4\cdot10^5$ испытаний на каждое $\sigma$.
+
+```{python}
+def soft_llr(x, sigma):
+    """ln[L(1|x)/L(0|x)] для массива x (k от −6 до 6 достаточно)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+sig7 = np.array([0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7])
+SHOTS7 = 400_000
+# p_hard[i], p_soft[i] — логическая ошибка жёсткого и мягкого декодирования при sig7[i]
+# ВАШ КОД
+raise NotImplementedError
+
+p1 = np.array([p_err_exact(s) for s in sig7])
+fig, axs = plt.subplots(1, 2, figsize=(10.4, 3.8))
+axs[0].semilogy(sig7, p1, "-", color="gray", label="одна мода")
+axs[0].semilogy(sig7, 3 * p1**2 - 2 * p1**3, ":", color="C0", label="$3p^2 - 2p^3$")
+axs[0].semilogy(sig7, p_hard, "o", color="C0", mfc="none", label="жёсткое (голосование)")
+axs[0].semilogy(sig7, p_soft, "s", color="C3", ms=5, label="мягкое (правдоподобие)")
+axs[0].set_xlabel("$\\sigma$")
+axs[0].set_ylabel("логическая ошибка")
+axs[0].legend(fontsize=8, loc="lower right")
+xx = np.linspace(-1.5, 2.5, 801) * SP
+axs[1].plot(xx / SP, soft_llr(xx, 0.5), color="C0")
+axs[1].axhline(0, color="gray", lw=0.8)
+axs[1].set_xlabel("$x/\\sqrt{\\pi}$")
+axs[1].set_ylabel("$\\ln[L(1|x)/L(0|x)]$, $\\sigma = 0{,}5$")
+plt.tight_layout()
+plt.show()
+for s, a, h, so in zip(sig7, p1, p_hard, p_soft):
+    print(f"σ = {s:.2f}: одна мода {a:.3e}, жёсткое {h:.3e}, мягкое {so:.3e}, выигрыш {h / max(so, 1e-9):.2f}")
+```
+
+**Проверка задания 7.** Жёсткое — $3p^2 - 2p^3$ с $p = P_{\text{err}}(\sigma)$; мягкое лучше жёсткого при каждом $\sigma$, выигрыш растёт при уменьшении шума (при $\sigma = 0{,}4$ — около 4, лекция II.10, §4); на примере $x/\sqrt\pi = (0{,}80;\ 0{,}55;\ 0{,}05)$, $\sigma = 0{,}5$ решения расходятся.
+
+```{python}
+ph_th = 3 * p1**2 - 2 * p1**3
+assert np.all(np.abs(p_hard - ph_th) < 5 * np.sqrt(ph_th / SHOTS7) + 2e-5), np.round((p_hard - ph_th) / np.sqrt(ph_th / SHOTS7), 1)
+assert np.all(p_soft < p_hard)
+gain = p_hard / np.maximum(p_soft, 1 / SHOTS7)
+i04, i07 = list(sig7).index(0.4), list(sig7).index(0.7)
+assert 3.0 < gain[i04] < 6.5 and 1.05 < gain[i07] < 1.4 and gain[i04] > gain[list(sig7).index(0.5)] > gain[i07], np.round(gain, 2)
+ex = np.array([0.80, 0.55, 0.05]) * SP
+assert decode_bit(ex).tolist() == [1, 1, 0] and soft_llr(ex, 0.5).sum() < 0
+assert abs(soft_llr(np.array([0.5 * SP]), 0.5)[0]) < 1e-9 and soft_llr(np.array([SP]), 0.5)[0] > 3
+print(f"✓ задание 7: выигрыш мягкого декодирования {gain[0]:.1f} (σ = {sig7[0]}) … {gain[-1]:.2f} (σ = {sig7[-1]}); "
+      f"при σ = 0,4 — {gain[i04]:.1f}")
+```
+
+## Дополнительное задание (*)
+
+Двухкомпонентный cat-код при потерях фотонов: динамика функции Вигнера и чётности, связь скачков чётности с потерей фотона.
+
+*Соглашения.* Чётная кошка $\lvert C^+_\alpha\rangle$, $\alpha = 2$, $N = 40$, потери $\kappa = 1$ (`qt.mesolve`, оператор скачка $\sqrt\kappa a$), $t\in[0; 1]$. Аналитика (проверьте вывод): канал потерь переводит $\lvert\pm\alpha\rangle\to\lvert\pm\beta\rangle$, $\beta = \alpha e^{-\kappa t/2}$, а когерентности $\lvert\alpha\rangle\langle-\alpha\rvert$ умножаются на $c = \exp[-2\lvert\alpha\rvert^2(1 - e^{-\kappa t})]$, откуда $\langle\Pi\rangle = \dfrac{e^{-2\lvert\beta\rvert^2} + c}{1 + c\,e^{-2\lvert\beta\rvert^2}}$, $\Pi = e^{i\pi\hat n}$. Траектории — `qt.mcsolve` (20 траекторий, зерна из `rng`): чётность вдоль траектории и моменты скачков (`col_times`).
+
+```{python}
+NC, alpha_c, kappa_c = 40, 2.0, 1.0
+tl = np.linspace(0, 1, 201)
+Pi_op = qt.Qobj(np.diag((-1.0) ** np.arange(NC)))
+
+
+def parity_theory(t):
+    """Аналитическое <Π>(t) для чётной кошки при потерях."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# par_me — <Π>(t) из mesolve на сетке tl; W_snap[t] — функции Вигнера при t = 0; 0,05; 0,2; 1;
+# traj_par[j] — чётность j-й траектории mcsolve на сетке tl, traj_jumps[j] — моменты скачков
+# ВАШ КОД
+raise NotImplementedError
+
+fig = plt.figure(figsize=(12, 6))
+gs_ = fig.add_gridspec(2, 4)
+for k, (t, W) in enumerate(W_snap.items()):
+    ax = fig.add_subplot(gs_[0, k])
+    wigner_plot(ax, W, f"$\\kappa t$ = {t:g}".replace(".", ","))
+    if k == 0:
+        ax.set_ylabel("$p$")
+ax = fig.add_subplot(gs_[1, :2])
+ax.plot(tl, par_me, color="C0", label="mesolve")
+ax.plot(tl[::10], parity_theory(tl[::10]), "o", ms=4, mfc="none", color="k", label="аналитика")
+ax.set_xlabel("$\\kappa t$")
+ax.set_ylabel("$\\langle\\Pi\\rangle$")
+ax.legend(fontsize=8)
+ax = fig.add_subplot(gs_[1, 2:])
+for j in range(3):
+    l, = ax.plot(tl, traj_par[j] + 2.6 * j, lw=1.2)
+    for tj in traj_jumps[j]:
+        ax.axvline(tj, ymin=0, ymax=1, color=l.get_color(), ls=":", lw=0.8)
+ax.set_yticks([2.6 * j for j in range(3)], [f"траектория {j + 1}" for j in range(3)])
+ax.set_xlabel("$\\kappa t$ (пунктир — моменты скачков)")
+ax.set_title("чётность $\\pm1$ вдоль траекторий", fontsize=10)
+plt.tight_layout()
+plt.show()
+mean_jumps = np.mean([len(j) for j in traj_jumps])
+print(f"<Π>(κt = 1): mesolve {par_me[-1]:.4f}, аналитика {parity_theory(1.0):.4f}; среднее число скачков {mean_jumps:.2f} "
+      f"(ожидание n̄(1 − e^(−κt)) = {alpha_c**2 * np.tanh(alpha_c**2) * (1 - np.exp(-1)):.2f})")
+```
+
+```{python}
+assert np.max(np.abs(par_me - parity_theory(tl))) < 1e-4, np.max(np.abs(par_me - parity_theory(tl)))
+assert abs(par_me[0] - 1) < 1e-9 and par_me[-1] < 0.1
+assert len(traj_par) == 20 and len(traj_jumps) == 20
+for p_, jumps in zip(traj_par, traj_jumps):
+    assert np.all(np.abs(np.abs(p_) - 1) < 1e-6), "вдоль траектории чётность ровно ±1"
+    assert abs(p_[-1] - (-1) ** len(jumps)) < 1e-6, "каждый скачок меняет чётность"
+    flips = np.count_nonzero(np.diff(np.sign(p_)))
+    assert flips <= len(jumps) and (len(jumps) - flips) % 2 == 0
+assert abs(np.mean(traj_par, axis=0)[-1] - par_me[-1]) < 0.6
+assert 1.0 < mean_jumps < 4.5
+print(f"✓ дополнительное задание: <Π>(t) по mesolve = аналитика; на 20 траекториях чётность ±1 и меняется при каждом скачке "
+      f"(в среднем {mean_jumps:.1f} скачка за κt = 1)")
+```
+
+## Сдать
+
+Ноутбук, отчёт, функции в `qlib`.
+
+## Контрольные вопросы
+
+1. Почему идеальные GKP-состояния нефизичны, а приближённые — нет?
+2. Как выразить сжатие в децибелах через $\Delta$ в вашей конвенции? Сколько дБ нужно на практике?
+3. Почему многомодовые GKP-коды моделируют в гауссовой модели шума, а не в базисе Фока?
+4. В чём состоит выигрыш от аналоговой информации синдрома и почему он невозможен в кубитных кодах?
