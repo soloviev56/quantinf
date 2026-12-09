@@ -1,0 +1,622 @@
+---
+# Сгенерировано scripts/labs.py из эталонного решения — не редактировать вручную.
+# Правки вносятся в Лабораторные_решения/ЛР16_Энтропия_Холево_BB84/решение.qmd, затем `labs.py build`.
+title: "ЛР16. Энтропия, граница Холево, моделирование BB84"
+jupyter: python3
+---
+
+**Лекции:** [II.11](../../Лекции/Часть_II/II.11_Энтропия/лекция.qmd)–[II.15](../../Лекции/Часть_II/II.15_Практическая_QKD/лекция.qmd) ([II.12](../../Лекции/Часть_II/II.12_Информация_Холево/лекция.qmd), [II.13](../../Лекции/Часть_II/II.13_Пропускные_способности/лекция.qmd), [II.14](../../Лекции/Часть_II/II.14_QKD_протоколы/лекция.qmd)). **Стек:** NumPy, SciPy (`optimize`).
+
+**Цель:** численно проверить энтропийные неравенства; увидеть разрыв между информацией Холево и доступной информацией; смоделировать BB84 от отправки фотонов до финального ключа.
+
+**Как работать с заготовкой.** Ячейки выполняются сверху вниз. В ячейках с пометкой `# ВАШ КОД` уберите строку `raise NotImplementedError` и напишите решение. После каждого задания идёт ячейка **проверки**: она сверяет ваш результат с контрольными значениями и печатает «✓». Проверка не заменяет отчёт: графики, выводы и сравнение с теорией — ваша часть работы. Энтропийные функции после проверки перенесите в `qlib/entropy.py`, моделирование BB84 — в `qlib/qkd.py`, а проверки — в `tests/` (см. общие положения практикума). Вся работа идёт около минуты в один поток.
+
+**Соглашения.** Все энтропии — в битах ($\log_2$). $h(x) = -x\log_2x - (1-x)\log_2(1-x)$ — двоичная энтропия. Порядок подсистем в тензорном произведении — «книжный»: $\rho_{ABC}$ на $\mathbb C^2\otimes\mathbb C^2\otimes\mathbb C^2$, первый множитель — $A$ (как `np.kron`). Частичный след — `ptrace(rho, dims, keep)` из подготовки.
+
+## Допуск
+
+Письменно, до начала работы:
+
+- вычислите информацию Холево ансамбля $\{\lvert0\rangle, \lvert+\rangle\}$ с вероятностями $\frac12$;
+- выведите QBER атаки «перехват–пересылка» (25 %) и асимптотическую скорость ключа $1 - 2h(Q)$.
+
+```{python}
+#| code-fold: true
+#| code-summary: "Подготовка: импорты и обозначения"
+import time
+from math import ceil, comb, exp, factorial, floor, log, log2, pi, sqrt
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import brentq, minimize
+from scipy.signal import fftconvolve
+
+rng = np.random.default_rng(2026)
+
+
+def h(x):
+    """Двоичная энтропия, биты (h(0) = h(1) = 0)."""
+    x = np.asarray(x, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = -x * np.log2(x) - (1 - x) * np.log2(1 - x)
+    out = np.where((x <= 0) | (x >= 1), 0.0, out)
+    return float(out) if out.ndim == 0 else out
+
+
+def ptrace(rho, dims, keep):
+    """Частичный след: оставить подсистемы keep (список номеров) из dims; можно заменить своей функцией из qlib.
+    Работает и с пачкой матриц: rho формы (M, d, d)."""
+    dims = list(dims)
+    n, L = len(dims), "abcdefghijkl"
+    batch = rho.ndim == 3
+    r = rho.reshape(((rho.shape[0],) if batch else ()) + tuple(dims) * 2)
+    sub = "".join(L[i] for i in range(n)) + "".join(L[i].upper() if i in keep else L[i] for i in range(n))
+    out = "".join(L[i] for i in keep) + "".join(L[i].upper() for i in keep)
+    if batch:
+        sub, out = "z" + sub, "z" + out
+    d = int(np.prod([dims[i] for i in keep]))
+    res = np.einsum(sub + "->" + out, r)
+    return res.reshape((rho.shape[0], d, d) if batch else (d, d))
+
+
+def proj(v):
+    v = np.asarray(v, complex)
+    return np.outer(v, v.conj()) / np.vdot(v, v).real
+
+
+X = np.array([[0, 1], [1, 0]], complex)
+Y = np.array([[0, -1j], [1j, 0]])
+Z = np.diag([1.0, -1.0]).astype(complex)
+k0, k1 = np.array([1, 0], complex), np.array([0, 1], complex)
+plus, minus = (k0 + k1) / sqrt(2), (k0 - k1) / sqrt(2)
+PHI_PLUS = (np.kron(k0, k0) + np.kron(k1, k1)) / sqrt(2)
+```
+
+## Задание 1. Энтропийные неравенства
+
+Функции `vn_entropy`, `relative_entropy`, `mutual_info`, `cond_entropy`. На $10^4$ случайных трёхкубитных состояниях проверьте субаддитивность, неравенство Араки–Либа и сильную субаддитивность. Покажите отрицательную условную энтропию для состояния Белла.
+
+*Соглашения.* `relative_entropy(rho, sigma)` возвращает `np.inf`, если носитель $\rho$ не лежит в носителе $\sigma$. `mutual_info(rho, dims)` и `cond_entropy(rho, dims)` — для двудольного $\rho_{AB}$, `dims = (dA, dB)`; `cond_entropy` — это $S(A|B) = S(AB) - S(B)$. Случайные состояния — «гинибровские» $\rho = GG^\dagger/\operatorname{Tr}GG^\dagger$, $G$ — комплексная гауссова матрица $8\times k$, ранг $k$ равновероятно от 1 до 8 (тогда среди них есть и чистые, и полного ранга). Запас неравенства — разность «большая часть минус меньшая», он должен быть $\ge0$.
+
+```{python}
+def vn_entropy(rho):
+    """S(ρ) = −Tr ρ log₂ ρ."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def relative_entropy(rho, sigma, tol=1e-12):
+    """S(ρ‖σ) = Tr ρ (log₂ρ − log₂σ); np.inf, если supp ρ ⊄ supp σ."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def mutual_info(rho, dims):
+    """I(A:B) = S(A) + S(B) − S(AB)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def cond_entropy(rho, dims):
+    """S(A|B) = S(AB) − S(B)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+NST = 10_000
+# ranks[i] — ранг i-го состояния; margins — словарь с массивами запасов длины NST:
+# "субаддитивность" S(A)+S(B)−S(AB), "Араки–Либ" S(AB)−|S(A)−S(B)|, "ССА" S(AB)+S(BC)−S(ABC)−S(B),
+# "слабая монотонность" S(AB)+S(BC)−S(A)−S(C)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, axs = plt.subplots(1, 4, figsize=(12, 3.0), sharey=True)
+for ax, (name, m) in zip(axs, margins.items()):
+    ax.hist(m, bins=50, color="C0", alpha=0.8)
+    ax.axvline(0, color="k", lw=0.8)
+    ax.set_title(f"{name}\nmin = {m.min():.2e}", fontsize=9)
+    ax.set_xlabel("запас, бит")
+axs[0].set_ylabel("число состояний")
+plt.tight_layout()
+plt.show()
+rho_bell = proj(PHI_PLUS)
+print(f"Белл: S(AB) = {vn_entropy(rho_bell):.4f}, S(A|B) = {cond_entropy(rho_bell, (2, 2)):.4f}, "
+      f"I(A:B) = {mutual_info(rho_bell, (2, 2)):.4f}")
+for name, m in margins.items():
+    print(f"{name:20s} минимальный запас {m.min():.2e}")
+```
+
+**Проверка задания 1.** Энтропии известных состояний (таблица лекции II.11, §3: Белл $S(A|B) = -1$, $I = 2$; классически коррелированное — 0 и 1; $I/4$ — 1 и 0); неравенство Клейна $S(\rho\|\sigma)\ge0$ и $I(A:B) = S(\rho_{AB}\|\rho_A\otimes\rho_B)$; монотонность относительной энтропии под частичным следом; все три неравенства на $10^4$ состояниях, равенство в слабой монотонности для чистых.
+
+```{python}
+assert abs(cond_entropy(rho_bell, (2, 2)) + 1) < 1e-10 and abs(mutual_info(rho_bell, (2, 2)) - 2) < 1e-10
+rho_cl = 0.5 * (proj(np.kron(k0, k0)) + proj(np.kron(k1, k1)))
+assert abs(cond_entropy(rho_cl, (2, 2))) < 1e-10 and abs(mutual_info(rho_cl, (2, 2)) - 1) < 1e-10
+assert abs(cond_entropy(np.eye(4) / 4, (2, 2)) - 1) < 1e-10 and abs(mutual_info(np.eye(4) / 4, (2, 2))) < 1e-10
+assert relative_entropy(proj(k0), proj(k1)) == np.inf and relative_entropy(np.eye(2) / 2, proj(k0)) == np.inf
+assert abs(relative_entropy(proj(k0), np.eye(2) / 2) - 1) < 1e-10 and np.isfinite(relative_entropy(proj(k0), np.eye(2) / 2))
+chk = np.random.default_rng(7)
+
+
+def _rr(d, rk):
+    G = chk.normal(size=(d, rk)) + 1j * chk.normal(size=(d, rk))
+    r = G @ G.conj().T
+    return r / np.trace(r).real
+
+
+for _ in range(200):
+    r1, r2 = _rr(4, chk.integers(1, 5)), _rr(4, 4)
+    d12 = relative_entropy(r1, r2)
+    assert d12 >= -1e-10 and d12 >= relative_entropy(ptrace(r1, (2, 2), [0]), ptrace(r2, (2, 2), [0])) - 1e-9
+    prod = np.kron(ptrace(r1, (2, 2), [0]), ptrace(r1, (2, 2), [1]))
+    assert abs(mutual_info(r1, (2, 2)) - relative_entropy(r1, prod)) < 1e-8
+assert len(ranks) == NST and set(np.unique(ranks)) == set(range(1, 9))
+for name in ("субаддитивность", "Араки–Либ", "ССА", "слабая монотонность"):
+    assert len(margins[name]) == NST and margins[name].min() > -1e-9, (name, margins[name].min())
+assert np.abs(margins["слабая монотонность"][ranks == 1]).max() < 1e-8          # равенство для чистых ρ_ABC
+assert margins["слабая монотонность"][ranks > 1].min() > 1e-6
+print(f"✓ задание 1: Белл S(A|B) = {cond_entropy(rho_bell, (2, 2)):.3f}; минимальные запасы на {NST} состояниях: "
+      + ", ".join(f"{k} {v.min():.1e}" for k, v in margins.items()))
+```
+
+## Задание 2. Холево и доступная информация
+
+- Ансамбли: $\{\lvert0\rangle, \lvert+\rangle\}$; трин-состояния; тетраэдральные состояния.
+- Вычислите $\chi$.
+- Найдите доступную информацию численной оптимизацией по POVM из $k = 2\ldots6$ элементов ранга 1 (с параметризацией, гарантирующей POVM).
+- *Контроль:* для трин-состояний $\chi = 1$ бит, $I_{\text{acc}} = \log_23 - 1\approx0{,}585$ бита.
+
+*Соглашения.* Трин $\lvert t_k\rangle = \cos\frac{\pi k}3\lvert0\rangle + \sin\frac{\pi k}3\lvert1\rangle$, $p = \frac13$; тетраэдр — чистые состояния с векторами Блоха в вершинах правильного тетраэдра $(1,1,1)/\sqrt3$, $(1,-1,-1)/\sqrt3$, $(-1,1,-1)/\sqrt3$, $(-1,-1,1)/\sqrt3$, $p = \frac14$. Параметризация POVM: произвольные векторы $m_j\in\mathbb C^d$, $G = \sum_jm_jm_j^\dagger$, $E_j = G^{-1/2}m_jm_j^\dagger G^{-1/2}$ — всегда POVM ранга 1 (лекция II.12, §3.1). Оптимизация — `scipy.optimize.minimize` (L-BFGS-B) из нескольких случайных стартов (5 достаточно).
+
+```{python}
+def chi(ps, rhos):
+    """Информация Холево ансамбля {p_x, ρ_x}."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def shannon_mi(ps, rhos, povm):
+    """I(X:Y) при p(y|x) = Tr(E_y ρ_x)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def povm_from_params(theta, d, k):
+    """POVM из k элементов ранга 1 по вещественному вектору параметров theta (массив k × d × d)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def accessible_info(ps, rhos, k, starts=5):
+    """(max I(X:Y), POVM) по POVM из k элементов ранга 1."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def bloch_state(n):
+    return 0.5 * (np.eye(2) + n[0] * X + n[1] * Y + n[2] * Z)
+
+
+ENS = {
+    "{|0>,|+>}": ([0.5, 0.5], [proj(k0), proj(plus)]),
+    "трин": ([1 / 3] * 3, [proj([np.cos(pi * k / 3), np.sin(pi * k / 3)]) for k in range(3)]),
+    "тетраэдр": ([0.25] * 4, [bloch_state(np.array(v) / sqrt(3)) for v in ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1))]),
+}
+KS = range(2, 7)
+# CHI[имя] — χ; ACC[имя][j] — найденная I_acc при k = KS[j]; POVM_BEST[имя] — лучшая найденная POVM (массив k × 2 × 2)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.2, 3.6))
+for (name, vals), mk in zip(ACC.items(), "os^"):
+    l, = ax.plot(list(KS), vals, mk + "-", label=f"{name}: $I_{{acc}}$")
+    ax.axhline(CHI[name], color=l.get_color(), ls="--", lw=0.8)
+ax.set_xlabel("число элементов POVM $k$")
+ax.set_ylabel("бит")
+ax.set_title("штрихи — информация Холево $\\chi$", fontsize=10)
+ax.set_ylim(0, 1.3)
+ax.legend(fontsize=7, loc="upper center", ncol=3)
+plt.tight_layout()
+plt.show()
+for name in ENS:
+    print(f"{name:10s} χ = {CHI[name]:.4f};  I_acc(k = 2..6) = " + ", ".join(f"{v:.4f}" for v in ACC[name]))
+```
+
+**Проверка задания 2.** $\chi$ по таблице лекции II.12, §1 (0,6009; 1; 1); $I_{\text{acc}}$: трин $\log_23 - 1$ при $k\ge3$ и $0{,}4591$ при $k = 2$, тетраэдр $\log_2\frac43$ при $k\ge4$, $\{\lvert0\rangle, \lvert+\rangle\}$ — $1 - h(\sin^2\frac\pi8)$ уже при $k = 2$; $I_{\text{acc}}\le\chi$; найденные POVM — POVM; $k>d^2$ не улучшает (теорема Дэвиса).
+
+```{python}
+assert abs(CHI["{|0>,|+>}"] - h(np.cos(pi / 8) ** 2)) < 1e-9 and abs(CHI["трин"] - 1) < 1e-9 and abs(CHI["тетраэдр"] - 1) < 1e-9
+for name, (ps, rs) in ENS.items():
+    E = POVM_BEST[name]
+    assert np.allclose(sum(E), np.eye(2), atol=1e-8) and all(np.linalg.eigvalsh(e).min() > -1e-9 for e in E), name
+    assert abs(shannon_mi(ps, rs, E) - max(ACC[name])) < 1e-6
+    assert max(ACC[name]) <= CHI[name] + 1e-9
+    assert max(ACC[name][3:]) < ACC[name][2] + 1e-4, "k = 5, 6 не лучше k = 4"
+acc = {n: dict(zip(KS, v)) for n, v in ACC.items()}
+assert abs(acc["трин"][3] - (log2(3) - 1)) < 1e-4 and abs(acc["трин"][2] - 0.4591) < 1e-3
+assert abs(acc["тетраэдр"][4] - log2(4 / 3)) < 1e-4 and acc["тетраэдр"][3] < log2(4 / 3) - 0.03
+assert abs(acc["{|0>,|+>}"][2] - (1 - h(np.sin(pi / 8) ** 2))) < 1e-4
+I_meas = shannon_mi(*ENS["{|0>,|+>}"], np.array([proj(k0), proj(k1)]))
+print(f"✓ задание 2: χ(трин) = {CHI['трин']:.4f}, I_acc(трин) = {acc['трин'][3]:.4f} (log₂3 − 1 = {log2(3) - 1:.4f}); "
+      f"тетраэдр {acc['тетраэдр'][4]:.4f}; {{|0>,|+>}} {acc['{|0>,|+>}'][2]:.4f} (измерение Z — {I_meas:.4f})")
+```
+
+## Задание 3. Сжатие Шумахера
+
+Для $\rho = p\lvert0\rangle\langle0\rvert + (1 - p)\lvert+\rangle\langle+\rvert$ вычислите комбинаторно (собственные значения $\rho^{\otimes n}$ — произведения собственных значений $\rho$) верность сжатия на подпространство размерности $2^{nR}$ при $n = 10\ldots200$. Покажите порог $R = S(\rho)$.
+
+*Соглашения.* Верность — максимальный вес $\operatorname{Tr}(P\rho^{\otimes n})$ подпространства размерности $\lfloor2^{nR}\rfloor$: сумма $\lfloor2^{nR}\rfloor$ наибольших собственных значений $\rho^{\otimes n}$ (через неё оценивается и верность схемы, лекция II.11, §6). Собственные значения $\lambda^{n-j}(1-\lambda)^j$ с кратностью $\binom nj$ — суммируйте по $j$, не строя матриц. Основной расчёт — при $p = \frac12$ (как в лекции), затем — сдвиг порога при $p = 0{,}8$. `R_half(n)` — скорость, при которой вес равен $\frac12$ (решите уравнение по $R$).
+
+```{python}
+def rho_source(p):
+    return p * proj(k0) + (1 - p) * proj(plus)
+
+
+def schumacher_weight(lam, n, R):
+    """Сумма floor(2^{nR}) наибольших собственных значений ρ^{⊗n}; lam — собственные значения ρ (2 шт.)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def R_half(lam, n):
+    """Скорость R, при которой вес равен 1/2."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+lam05 = np.linalg.eigvalsh(rho_source(0.5))
+S05 = vn_entropy(rho_source(0.5))
+NS = (10, 20, 50, 100, 200)
+RG = np.linspace(0.05, 1.0, 96)
+# W3[i, j] — вес при n = NS[i], R = RG[j]; rhalf[n] — R_half для n из (50, 200, 1000);
+# S08, rhalf08 — S(ρ) и R_half при p = 0,8, n = 1000
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.2, 3.8))
+for i, (n, ls) in enumerate(zip(NS, ["-", "--", "-.", ":", "-"])):
+    ax.plot(RG, W3[i], ls, lw=1.2 + 0.3 * (i == len(NS) - 1), label=f"$n = {n}$")
+ax.axvline(S05, color="k", lw=0.8)
+ax.text(S05 + 0.01, 0.05, "$S(\\rho) = $" + f"{S05:.4f}".replace(".", ","), fontsize=8)
+ax.set_xlabel("скорость $R$, кубит на символ")
+ax.set_ylabel("вес $2^{nR}$-мерного подпространства")
+ax.legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+print("R_half:", ", ".join(f"n = {n}: {r:.4f}" for n, r in rhalf.items()), f"; S(ρ) = {S05:.4f}")
+print(f"p = 0,8: S(ρ) = {S08:.4f}, R_half(n = 1000) = {rhalf08:.4f}")
+```
+
+**Проверка задания 3.** Таблица лекции II.11, §6 ($n = 100$: $R = 0{,}5$ — 0,2720, $R = 0{,}7$ — 0,9515); порог: $R_{1/2}\to S(\rho)$ с ростом $n$ ($0{,}528\to0{,}578\to0{,}595$); при $R<S$ вес убывает с $n$, при $R>S$ растёт; сравнение с прямой диагонализацией при малом $n$.
+
+```{python}
+assert abs(S05 - 0.6009) < 1e-4
+assert abs(schumacher_weight(lam05, 100, 0.5) - 0.2720) < 2e-4 and abs(schumacher_weight(lam05, 100, 0.7) - 0.9515) < 2e-4
+assert abs(schumacher_weight(lam05, 10, 0.4) - 0.5876) < 2e-4
+ev6 = np.sort(np.linalg.eigvalsh(np.kron(np.kron(rho_source(0.5), rho_source(0.5)), np.kron(rho_source(0.5), rho_source(0.5)))))[::-1]
+for R in (0.3, 0.5, 0.75):
+    assert abs(schumacher_weight(lam05, 4, R) - ev6[:int(2 ** (4 * R))].sum()) < 1e-10
+assert rhalf[50] < rhalf[200] < rhalf[1000] < S05 and S05 - rhalf[1000] < 0.01 and S05 - rhalf[50] > 0.05
+iR4, iR8 = np.argmin(np.abs(RG - 0.4)), np.argmin(np.abs(RG - 0.8))
+assert np.all(np.diff(W3[:, iR4]) < 0) and np.all(np.diff(W3[1:, iR8]) > 0)
+assert abs(S08 - h(np.linalg.eigvalsh(rho_source(0.8))[0])) < 1e-9 and S08 < S05 and abs(rhalf08 - S08) < 0.02
+print(f"✓ задание 3: R_half = {rhalf[50]:.3f} → {rhalf[200]:.3f} → {rhalf[1000]:.3f} → S(ρ) = {S05:.4f}; "
+      f"при p = 0,8 порог {rhalf08:.3f} (S = {S08:.4f})")
+```
+
+## Задание 4. BB84: передача
+
+$N = 10^6$ отправок. Канал: деполяризующий шум + доля $f$ перехватов «перехват–пересылка».
+
+- Просеивание ($\approx1/2$).
+- Оценка QBER по случайной выборке. *Контроль:* QBER $= f/4 +$ вклад шума.
+- Доверительный интервал оценки QBER (неравенство Хёфдинга).
+
+*Соглашения.* Деполяризующий шум с параметром $p$: с вероятностью $p$ кубит заменяется на $I/2$ (Боб получает случайный бит), то есть ошибка $p/2$ в любом базисе; шум действует после Евы. Основной расчёт — $p = 0{,}04$, $f = 0{,}2$; тогда независимые ошибки складываются как $Q = q_1 + q_2 - 2q_1q_2$, $q_1 = f/4$, $q_2 = p/2$. Выборка для оценки — 10 % просеянных бит, раскрытые биты из ключа удаляются. Односторонний интервал Хёфдинга: $\Pr[Q>\hat Q + \delta]\le e^{-2k\delta^2} = \varepsilon_{\text{PE}}$, $\varepsilon_{\text{PE}} = 10^{-10}$. Покрытие интервала проверьте повторением оценки ($k = 2000$, $\varepsilon = 0{,}01$, 4000 повторов) — доля промахов $\le\varepsilon$.
+
+```{python}
+def bb84_transmit(N, p_dep, f, rng):
+    """Моделирование передачи: возвращает (a, alpha, beta, b) — биты и базисы (0 = Z, 1 = X) Алисы и Боба."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def hoeffding_delta(k, eps):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+N4, P_DEP, F_IR = 10**6, 0.04, 0.2
+eps_pe = 1e-10
+# sift_frac — доля просеянных; A, B — просеянные строки Алисы и Боба; Q_emp — истинная доля ошибок в просеянных;
+# Q_hat — оценка по выборке 10 %, k — размер выборки, delta — δ Хёфдинга; KA, KB — оставшиеся (ключевые) биты;
+# miss — доля промахов в проверке покрытия; f_grid, q_grid — QBER от f (p = 0, N = 2·10^5 для каждого f)
+# ВАШ КОД
+raise NotImplementedError
+
+Q_true = F_IR / 4 + P_DEP / 2 - 2 * (F_IR / 4) * (P_DEP / 2)
+fig, ax = plt.subplots(figsize=(5.6, 3.4))
+ax.plot(f_grid, q_grid, "o", label="моделирование, $p = 0$")
+ax.plot(f_grid, f_grid / 4, "-", color="gray", label="$f/4$")
+ax.set_xlabel("доля перехватов $f$")
+ax.set_ylabel("QBER")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"просеяно {nS} ({sift_frac:.4f}); QBER = {Q_emp:.4f} (ожидается {Q_true:.4f}); выборка k = {k}: Q̂ = {Q_hat:.4f}, "
+      f"δ = {delta:.4f}; покрытие Хёфдинга: промахов {miss:.4f} при ε = 0,01")
+```
+
+**Проверка задания 4.** Просеивание $\frac12$ в пределах статистики; QBER $= f/4 + p/2 - fp/4$; оценка по выборке в пределах интервала; $\delta = 0{,}0152$ при $k\approx5\cdot10^4$ (лекция II.14, (2.2)); покрытие $\le\varepsilon$; без шума QBER $= f/4$, при $f = 1$ — 25 %.
+
+```{python}
+assert len(a) == N4 and abs(sift_frac - 0.5) < 5 * 0.5 / sqrt(N4)
+assert abs(Q_emp - Q_true) < 5 * sqrt(Q_true / nS), (Q_emp, Q_true)
+assert len(KA) == len(KB) == nS - k and abs(k - nS / 10) <= 1
+assert Q_emp <= Q_hat + delta and abs(Q_hat - Q_emp) < 5 * sqrt(Q_true / k)
+assert abs(hoeffding_delta(50_000, 1e-10) - 0.0152) < 1e-4 and miss <= 0.01
+assert np.all(np.abs(q_grid - f_grid / 4) < 5 * sqrt(0.25 / 100_000) + 1e-3), np.round(q_grid, 4)
+print(f"✓ задание 4: просеяно {sift_frac:.4f}, QBER {Q_emp:.4f}, Q̂ = {Q_hat:.4f} ± {delta:.4f}; "
+      f"при f = 1 QBER = {q_grid[-1]:.4f}")
+```
+
+## Задание 5. BB84: постобработка
+
+Упрощённая коррекция ошибок (Cascade-подобный бинарный поиск по блокам) с подсчётом раскрытых битов. Усиление приватности хешированием матрицей Тёплица. Итоговая длина ключа против асимптотической $1 - 2h(Q)$. Объясните разницу (эффекты конечного размера).
+
+*Соглашения.* Cascade без обратного хода (лекция II.14, §2.4, §6): 10 проходов; на каждом — случайная перестановка, блоки размера $k_1 = \max(4, \lfloor0{,}73/\hat Q\rfloor)$ (затем удваивается), сравнение чётностей блоков (каждая — 1 раскрытый бит), в блоке с несовпадением — бинарный поиск одной ошибки (каждый шаг — 1 раскрытый бит). $f_{\text{EC}} = \text{leak}/(n\,h(\hat Q))$. Длина ключа (лекция II.14, (6.1)):
+$$
+\ell = \Bigl\lfloor n\bigl[1 - h(\hat Q + \delta)\bigr] - \text{leak} - 2\log_2\frac1{2\varepsilon_{\text{PA}}} - \log_2\frac2{\varepsilon_{\text{cor}}}\Bigr\rfloor,\qquad \varepsilon_{\text{PA}} = \varepsilon_{\text{cor}} = 10^{-10} .
+$$
+Хеш Тёплица $\ell\times n$ над $\mathbb F_2$ задаётся $n + \ell - 1$ случайными битами $t$: $T_{ij} = t_{i - j + n - 1}$; умножение — через свёртку (`scipy.signal.fftconvolve`), иначе матрица $5\cdot10^4\times4{,}5\cdot10^5$ не поместится в память. Затем — доля ключа $\ell/n_{\text{sift}}$ при $n_{\text{sift}} = 10^4\ldots10^8$ по той же формуле (с $Q$ из задания 4, найденным $f_{\text{EC}}$, выборкой 10 %).
+
+```{python}
+def cascade_lite(xa, xb, Qest, rng, passes=10):
+    """(исправленная строка Боба, число раскрытых бит)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def toeplitz_hash(x, t, ell):
+    """T x mod 2 для матрицы Тёплица ℓ × n с T[i, j] = t[i − j + n − 1]."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def key_length(n, Q_hat, delta, leak, eps_pa=1e-10, eps_cor=1e-10):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+# KB_corr, leak, fEC; ell — длина ключа; ell_asym = n(1 − 2h(Q_true)); KfA, KfB — итоговые ключи;
+# frac[i] — ℓ/n_sift при n_sift = NSIFT[i] (выборка 10 %, Q = Q_true, f_EC = fEC, leak = f_EC·n·h(Q))
+NSIFT = [10**4, 10**5, 10**6, 10**7, 10**8]
+n5 = len(KA)
+# ВАШ КОД
+raise NotImplementedError
+
+lim = 0.9 * (1 - (1 + fEC) * h(Q_true))
+fig, ax = plt.subplots(figsize=(6.0, 3.6))
+ax.semilogx(NSIFT, frac, "o-", label=f"$f_{{EC}} = {fEC:.3f}$".replace(".", "{,}"))
+ax.axhline(lim, color="C0", ls="--", lw=0.8, label="предел при $n\\to\\infty$")
+ax.axhline(1 - 2 * h(Q_true), color="gray", ls=":", label="$1 - 2h(Q)$")
+ax.set_xlabel("просеянных бит $n_{\\rm sift}$")
+ax.set_ylabel("$\\ell / n_{\\rm sift}$")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"n = {n5}: раскрыто {leak} бит, f_EC = {fEC:.3f}, остаточных ошибок {int((KA != KB_corr).sum())}")
+print(f"ℓ = {ell}; асимптотически n(1 − 2h(Q)) = {ell_asym:.0f} (доля {ell / ell_asym:.3f}); "
+      f"потери: δ — {n5 * (h(Q_hat + delta) - h(Q_hat)):.0f}, коррекция — {leak - n5 * h(Q_hat):.0f}")
+print("ℓ/n_sift:", ", ".join(f"{ns:.0e}: {fr:.4f}" for ns, fr in zip(NSIFT, frac)), f"; предел {lim:.4f}")
+```
+
+**Проверка задания 5.** Коррекция без остаточных ошибок и $1<f_{\text{EC}}<1{,}6$ (лекция: 1,35); хеш Тёплица совпадает с явной матрицей; ключи Алисы и Боба совпадают и сбалансированы; $0<\ell<n(1 - 2h(Q))$; при $n_{\text{sift}} = 10^4$ ключа нет, при $10^8$ — близко к пределу $0{,}9[1 - (1 + f_{\text{EC}})h(Q)]$.
+
+```{python}
+assert int((KA != KB_corr).sum()) == 0 and 1.0 < fEC < 1.6, fEC
+xs_, ts_ = rng.integers(0, 2, 20), rng.integers(0, 2, 26)
+assert np.array_equal(toeplitz_hash(xs_, ts_, 7), np.array([[ts_[i - j + 19] for j in range(20)] for i in range(7)]) @ xs_ % 2)
+assert len(KfA) == ell and np.array_equal(KfA, KfB) and abs(KfA.mean() - 0.5) < 5 / sqrt(ell)
+assert 0 < ell < ell_asym and 0.2 < ell / ell_asym < 0.6, (ell, ell_asym)
+assert frac[0] == 0 and np.all(np.diff(frac) >= 0) and abs(frac[-1] - lim) < 0.01
+print(f"✓ задание 5: f_EC = {fEC:.3f}, ℓ = {ell} ({ell / ell_asym:.2f} от асимптотики); "
+      f"ℓ/n_sift: 0 при 10⁴, {frac[2]:.3f} при 10⁶, {frac[-1]:.3f} при 10⁸")
+```
+
+## Задание 6. Расстояние
+
+Пропускание волокна $\eta = 10^{-\alpha L/10}$, $\alpha = 0{,}2$ дБ/км, темновые отсчёты детектора. Скорость ключа BB84 с идеальным однофотонным источником от $L$ против границы PLOB $-\log_2(1 - \eta)$. Где BB84 перестаёт работать?
+
+*Соглашения.* Модель (лекция II.15, (2.1) при $n = 1$): вероятность отсчёта на импульс $Y = 1 - (1 - Y_0)(1 - \eta)$, ошибка $e = [\frac12Y_0 + e_d(Y - Y_0)]/Y$; темновой отсчёт $Y_0 = 10^{-6}$ на импульс, ошибка оптики $e_d = 0{,}01$, эффективность детектора входит в $\eta$ (здесь — 1, чтобы сравнивать с PLOB при том же $\eta$). Скорость на импульс $R = \frac12Y[1 - 2h(e)]$ (просеивание $\frac12$, асимптотика Шора–Прескилла), $R = 0$, если выражение отрицательно. `L_max` — расстояние, где $R$ обращается в 0.
+
+```{python}
+ALPHA_DB, Y0_6, ED_6 = 0.2, 1e-6, 0.01
+
+
+def eta_fiber(L):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def rate_bb84(L):
+    """Скорость BB84 (бит на импульс) с однофотонным источником на расстоянии L км."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def plob(L):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+LG = np.linspace(0, 350, 351)
+# R6 = rate_bb84(LG), P6 = plob(LG); L_max — предельное расстояние, км
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.2, 3.8))
+ax.semilogy(LG, P6, "k--", lw=1, label="PLOB $-\\log_2(1-\\eta)$")
+ax.semilogy(LG[R6 > 0], R6[R6 > 0], "-", color="C0", label="BB84, однофотонный источник")
+ax.axvline(L_max, color="C3", ls=":", lw=1)
+ax.text(L_max - 5, 1e-3, f"$L_{{max}}$ ≈ {L_max:.0f} км", ha="right", fontsize=8, color="C3")
+ax.set_xlabel("расстояние $L$, км")
+ax.set_ylabel("бит на импульс")
+ax.set_ylim(1e-10, 2)
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+print(f"L_max = {L_max:.1f} км; R/PLOB при L = 50, 100, 200 км: " +
+      ", ".join(f"{rate_bb84(L) / plob(L):.3f}" for L in (50, 100, 200)))
+```
+
+**Проверка задания 6.** $R\le$ PLOB на всех расстояниях; при малых потерях $R\propto\eta$ (наклон $\log R$ по $L$ равен $-\alpha/10\cdot\ln10$); в точке $L_{\max}$ ошибка $e$ — около 11 % (нуль $1 - 2h(e)$); после $L_{\max}$ ключа нет.
+
+```{python}
+assert np.all(R6 <= P6 + 1e-15) and np.all(np.diff(R6) <= 1e-15)
+sl = np.polyfit(LG[20:150], np.log10(R6[20:150]), 1)[0]
+assert abs(sl + ALPHA_DB / 10) < 0.002, sl
+eta_m = eta_fiber(L_max)
+Ym = 1 - (1 - Y0_6) * (1 - eta_m)
+e_m = (0.5 * Y0_6 + ED_6 * (Ym - Y0_6)) / Ym
+assert abs(1 - 2 * h(e_m)) < 1e-3 and abs(e_m - 0.110) < 0.002
+assert rate_bb84(L_max - 5) > 0 and rate_bb84(L_max + 5) == 0 and 200 < L_max < 300
+print(f"✓ задание 6: L_max = {L_max:.0f} км (e = {e_m:.3f}); наклон log₁₀R = {sl:.4f} на км")
+```
+
+## Задание 7. E91 / BBM92
+
+Источник пар Белла с шумом. Одновременно оцените значение CHSH и скорость ключа. Покажите связь: при $S\to2$ ключ исчезает.
+
+*Соглашения.* Источник — изотропные пары $\rho_p = p\,\Phi^+ + (1 - p)I/4$ (лекция II.14, §5). Измерения в плоскости $XZ$: наблюдаемая $A(\theta) = \cos\theta\,Z + \sin\theta\,X$. Алиса случайно выбирает $\theta_A\in\{0, \frac\pi2\}$, Боб — $\theta_B\in\{0, \frac\pi2, \frac\pi4, -\frac\pi4\}$ (равновероятно). Пары с $\theta_A = \theta_B$ — ключ (QBER $Q$ — доля несовпадений); пары $\theta_A\in\{0,\frac\pi2\}$, $\theta_B\in\{\pm\frac\pi4\}$ — оценка $S = E(0,\frac\pi4) + E(0,-\frac\pi4) + E(\frac\pi2,\frac\pi4) - E(\frac\pi2,-\frac\pi4)$. Распределение исходов выведите из $\rho_p$ сами. Скорость — на просеянный бит, $r = \max(0, 1 - 2h(Q))$ (BBM92). $4\cdot10^5$ пар на каждое $p$.
+
+```{python}
+TH_A = np.array([0, pi / 2])
+TH_B = np.array([0, pi / 2, pi / 4, -pi / 4])
+
+
+def e91_run(p, npairs, rng):
+    """Моделирование: возвращает (ia, ib, a, b) — номера настроек Алисы и Боба и исходы (0/1)."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def e91_estimates(ia, ib, a, b):
+    """(S, Q): CHSH и QBER по ключевым парам."""
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+PS7 = np.array([0.70, 0.72, 0.75, 0.78, 0.80, 0.85, 0.90, 0.95, 1.0])
+NP7 = 400_000
+# S7[i], Q7[i], r7[i] — оценки CHSH, QBER и скорость ключа при PS7[i]
+# ВАШ КОД
+raise NotImplementedError
+
+pp = np.linspace(0.7, 1, 301)
+fig, ax = plt.subplots(figsize=(6.2, 3.8))
+ax.plot(2 * sqrt(2) * pp, np.maximum(0, 1 - 2 * h((1 - pp) / 2)), "-", color="gray", label="теория $1 - 2h((1-p)/2)$")
+ax.plot(S7, r7, "o", color="C0", label="моделирование")
+ax.axvline(2, color="k", lw=0.8)
+ax.axvline(2 * sqrt(2) * (1 - 2 * 0.110), color="C3", ls=":", lw=1)
+ax.text(2.03, 0.8, "$S = 2$", fontsize=8)
+ax.text(2 * sqrt(2) * 0.78 + 0.02, 0.6, "ключ исчезает\n($Q = 11$ %)", fontsize=8, color="C3")
+ax.set_xlabel("CHSH $S$")
+ax.set_ylabel("ключ на просеянный бит $r$")
+ax.legend(fontsize=8, loc="upper left")
+plt.tight_layout()
+plt.show()
+for p, s, q, r in zip(PS7, S7, Q7, r7):
+    print(f"p = {p:.2f}: S = {s:.4f} (2√2p = {2 * sqrt(2) * p:.4f}), Q = {q:.4f}, r = {r:.4f}")
+```
+
+**Проверка задания 7.** $S = 2\sqrt2p$ и $Q = (1-p)/2$ в пределах статистики (лекция II.14, табл. §5), т. е. $S = 2\sqrt2(1 - 2Q)$; ключ исчезает раньше, чем $S$ доходит до 2 (при $S\approx2{,}2$, $Q\approx11\,\%$); при $p = 1$ — $S = 2\sqrt2$, $Q = 0$.
+
+```{python}
+nchsh = NP7 / 8                                            # пар на одну из четырёх корреляций CHSH
+assert np.all(np.abs(S7 - 2 * sqrt(2) * PS7) < 5 * 2 / sqrt(nchsh)), np.round(S7 - 2 * sqrt(2) * PS7, 4)
+assert np.all(np.abs(Q7 - (1 - PS7) / 2) < 5 * sqrt(0.25 / (NP7 / 4)) + 1e-4), np.round(Q7 - (1 - PS7) / 2, 4)
+assert Q7[-1] == 0 and abs(S7[-1] - 2 * sqrt(2)) < 0.03
+assert np.all(r7[S7 < 2.15] == 0) and np.all(r7[S7 > 2.3] > 0)
+assert np.all(S7[r7 == 0] < 2.27) and np.any((S7 > 2.0) & (r7 == 0)), "есть точки с S > 2, но без ключа"
+print(f"✓ задание 7: при p = 1 S = {S7[-1]:.3f}; ключ исчезает между S = {S7[r7 == 0].max():.3f} и {S7[r7 > 0].min():.3f} — ещё при нарушении CHSH")
+```
+
+## Дополнительное задание (*)
+
+Ослабленный лазерный источник (пуассоновская статистика), атака с разделением числа фотонов, скорость ключа с decoy-состояниями (формула GLLP + метод decoy) от расстояния.
+
+*Соглашения.* Модель и параметры — как в лекции II.15, §2 (Ма и др., 2005, эксперимент GYS): $\alpha = 0{,}21$ дБ/км, $\eta_B = 0{,}045$, $Y_0 = 1{,}7\cdot10^{-6}$, $e_d = 0{,}033$, $f_{\text{EC}} = 1{,}22$, $q = \frac12$; $Y_n = 1 - (1 - Y_0)(1 - \eta)^n$, $e_nY_n = \frac12Y_0 + e_d(Y_n - Y_0)$; $Q_\mu = 1 - (1 - Y_0)e^{-\eta\mu}$, $E_\mu Q_\mu = \frac12Y_0 + e_d(Q_\mu - Y_0)$. GLLP: $R = q\{Q_1[1 - h(e_1)] - f_{\text{EC}}Q_\mu h(E_\mu)\}$. Три варианта: (а) без decoy — худший случай $Q_1 = Q_\mu - P_{\ge2}(\mu)$, $e_1 = E_\mu Q_\mu/Q_1$ (атака PNS); (б) бесконечно много приманок — точные $Y_1$, $e_1$; (в) вакуум + слабая приманка $\nu = 0{,}05$ — оценки $Y_1^L$, $e_1^U$ (лекция II.15, (2.4)). $\mu$ оптимизируется на каждом $L$ по сетке.
+
+```{python}
+ALPHA_D, ETA_B, Y0_D, ED_D, FEC_D, QS_D = 0.21, 0.045, 1.7e-6, 0.033, 1.22, 0.5
+
+
+def pois(n, mu):
+    return exp(-mu) * mu ** n / factorial(n)
+
+
+def eta_det(L):
+    return ETA_B * 10 ** (-ALPHA_D * L / 10)
+
+
+def R_nodecoy(mu, L):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def R_decoy_inf(mu, L):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+def R_decoy_vw(mu, L, nu=0.05):
+    # ВАШ КОД
+    raise NotImplementedError
+
+
+LD = np.arange(0, 161, 2.0)
+MU_GRID = np.concatenate([np.logspace(-3.5, -1, 60), np.linspace(0.11, 1.0, 90)])
+# RD[v][i] — максимальная по μ скорость варианта v ∈ {"без decoy", "decoy ∞", "вакуум + ν"} при LD[i];
+# MU_OPT[v][i] — оптимальное μ; LMAX[v] — предельное расстояние (последнее L сетки с R > 0)
+# ВАШ КОД
+raise NotImplementedError
+
+fig, ax = plt.subplots(figsize=(6.4, 3.9))
+for (v, R_), mk in zip(RD.items(), ["o", "s", "^"]):
+    sel = R_ > 0
+    ax.semilogy(LD[sel], R_[sel], mk + "-", ms=3, mfc="none", label=f"{v}: $L_{{max}}$ = {LMAX[v]:.0f} км")
+ax.semilogy(LD, -np.log2(1 - eta_det(LD)), "k--", lw=0.8, label="PLOB для того же $\\eta$")
+ax.set_xlabel("$L$, км")
+ax.set_ylabel("бит на импульс")
+ax.set_ylim(1e-9, 1e-1)
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+for v in RD:
+    print(f"{v:10s}: L_max = {LMAX[v]:.0f} км; R(0) = {RD[v][0]:.2e} (μ_opt = {MU_OPT[v][0]:.3f}); "
+          f"R(40) = {RD[v][20]:.2e}")
+```
+
+```{python}
+assert 34 <= LMAX["без decoy"] <= 44 and 136 <= LMAX["decoy ∞"] <= 146 and 132 <= LMAX["вакуум + ν"] <= 146, LMAX
+assert abs(RD["decoy ∞"][0] - 2.56e-3) < 1e-4 and abs(MU_OPT["decoy ∞"][0] - 0.48) < 0.04
+assert MU_OPT["без decoy"][0] < 0.05 and np.all(RD["вакуум + ν"] <= RD["decoy ∞"] + 1e-15)
+for v in ("без decoy", "decoy ∞"):
+    sel = (RD[v] > 0) & (LD <= 0.6 * LMAX[v])
+    sl_v = np.polyfit(np.log10(eta_det(LD[sel])), np.log10(RD[v][sel]), 1)[0]
+    assert (1.7 < sl_v < 2.6) if v == "без decoy" else (0.9 < sl_v < 1.15), (v, sl_v)
+print(f"✓ дополнительное задание: L_max без decoy {LMAX['без decoy']:.0f} км, с decoy {LMAX['decoy ∞']:.0f} км "
+      f"(две приманки — {LMAX['вакуум + ν']:.0f} км); μ_opt с decoy ≈ {MU_OPT['decoy ∞'][0]:.2f}")
+```
+
+## Сдать
+
+Ноутбук, отчёт, функции в `qlib`.
+
+## Контрольные вопросы
+
+1. Почему условная квантовая энтропия может быть отрицательной и каков её операциональный смысл?
+2. Почему доступная информация может быть строго меньше информации Холево?
+3. Почему при QBER > 11 % ключ в BB84 по Шору–Прескиллу получить нельзя?
+4. От каких атак не защищает идеальное доказательство безопасности и почему нужны MDI- и DI-протоколы?
