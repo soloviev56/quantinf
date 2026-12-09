@@ -517,13 +517,49 @@ SPL = (lamd, exp(6 * lamd), (3 / (1 - p_) - 1) / 2)
 
 # ---------------------------------------------------------------------------
 section("4. CDR: обучение на почти-клиффордовых схемах")
+# Оценка CDR зависит от случайного обучающего набора, поэтому все числа раздела —
+# статистика по M_SETS независимым наборам (медиана, квартили, доля вырожденных наборов).
+rng_cdr = np.random.default_rng(404)  # свой генератор: раздел не зависит от вызовов rng выше
+M_SETS = 30
+_S_FULL = {}
+
+
+def noise_superop(p, gad, q):
+    """Шум кубита q (деполяризация p, затем затухание gad) как матрица DIM^2 x DIM^2 на векторе rho."""
+    key = (p, gad, q)
+    if key not in _S_FULL:
+        cols = []
+        for k in range(DIM * DIM):
+            E = np.zeros(DIM * DIM, complex); E[k] = 1; E = E.reshape(DIM, DIM)
+            if p:
+                E = apply_1q_kraus(E, dep1_kraus(p), q)
+            if gad:
+                E = apply_1q_kraus(E, ad_kraus(gad), q)
+            cols.append(E.ravel())
+        _S_FULL[key] = np.array(cols).T
+    return _S_FULL[key]
+
+
+def run_fast(gates, noise):
+    """То же, что run(gates, noise), но шум кубита — одно умножение на готовую матрицу (в ~4 раза быстрее)."""
+    rho = np.zeros((DIM, DIM), complex); rho[0, 0] = 1
+    for g in gates:
+        U = embed1(Rx(g[2] * (1 + noise.coh)), g[1]) if (noise.coh and g[0] == "rx") else gate_unitary(g)
+        rho = U @ rho @ dag(U)
+        p = noise.p2 if g[0] == "cx" else noise.p1
+        for q in ((g[1], g[1] + 1) if g[0] == "cx" else (g[1],)):
+            rho = (noise_superop(min(1, noise.scale * p), min(1, noise.scale * noise.gad), q) @ rho.ravel()).reshape(DIM, DIM)
+    return rho
+
+
+assert np.allclose(run_fast(trotter_circuit(3), NOISE), run(trotter_circuit(3), NOISE), atol=1e-13)
 
 
 def random_clifford_angle(t):
     """Один из двух ближайших кратных pi/2 углов, вероятность пропорциональна близости."""
     lo = np.floor(t / (pi / 2)) * (pi / 2)
     w = (t - lo) / (pi / 2)
-    return lo + (pi / 2 if rng.random() < w else 0.0)
+    return lo + (pi / 2 if rng_cdr.random() < w else 0.0)
 
 
 def cdr_training(gates, n_train, frac_keep):
@@ -533,41 +569,64 @@ def cdr_training(gates, n_train, frac_keep):
     keep = int(round(frac_keep * len(idx_nc)))
     train = []
     for _ in range(n_train):
-        kept = set(rng.choice(idx_nc, size=keep, replace=False)) if keep else set()
+        kept = set(rng_cdr.choice(idx_nc, size=keep, replace=False)) if keep else set()
         g2 = [g if (i in kept or g[0] == "cx") else (g[0], g[1], random_clifford_angle(g[2])) for i, g in enumerate(gates)]
         train.append(g2)
     return train
 
 
-def cdr_estimate(d, n_train=20, frac_keep=0.1, noise=NOISE, readout=None):
+def cdr_estimate(d, n_train=20, frac_keep=0.1, noise=NOISE):
+    """Один обучающий набор: оценка, (a, b), x_i, y_i, шумное значение целевой схемы."""
     gs = trotter_circuit(d)
     xs, ys = [], []
     for g2 in cdr_training(gs, n_train, frac_keep):
-        xs.append(expval(run(g2, noise), readout))
+        xs.append(expval(run_fast(g2, noise)))
         ys.append(expval(run(g2)))
     a, b = np.polyfit(xs, ys, 1)
-    return a * expval(run(gs, noise), readout) + b, (a, b), np.array(xs), np.array(ys)
+    xt = expval(run_fast(gs, noise))
+    return a * xt + b, (a, b), np.array(xs), np.array(ys), xt
 
 
-print("   d   E_ideal    E_noisy    CDR (20 схем, 10 % неклифф.)   |смещение|   наклон a")
+def cdr_sets(d, n_train=20, frac_keep=0.1, noise=NOISE, m=M_SETS):
+    """m независимых наборов: оценки, наклоны, доля вырожденных наборов (все y_i равны), первый набор целиком."""
+    r = [cdr_estimate(d, n_train, frac_keep, noise) for _ in range(m)]
+    est = np.array([x[0] for x in r])
+    slope = np.array([x[1][0] for x in r])
+    fail = np.mean([np.ptp(x[3]) < 1e-9 for x in r])
+    return est, slope, fail, r[0]
+
+
+print(f"  20 обучающих схем, 10 % неклиффордовых, {M_SETS} независимых наборов (медиана и квартили)")
+print("   d   E_ideal    E_noisy    CDR: медиана  [квартили]         медиана |смещ.|  наклон a  вырожд.")
 CDR = {}
 for d in (1, 2, 4, 6, 8, 10):
-    est, (a, b), xs, ys = cdr_estimate(d)
-    CDR[d] = (est, a, b)
-    print(f"  {d:2d}   {IDEAL[d]:+.4f}    {NOISY[d]:+.4f}    {est:+.4f}                       {abs(est - IDEAL[d]):.4f}       {a:.3f}")
-assert all(abs(CDR[d][0] - IDEAL[d]) < abs(NOISY[d] - IDEAL[d]) for d in (4, 6, 8, 10))
-print("  зависимость от числа обучающих схем и доли неклиффордовых гейтов (d = 6, среднее |смещение| по 5 повторам):")
+    est, slope, fail, first = CDR[d] = cdr_sets(d)
+    q1, q3 = np.quantile(est, [0.25, 0.75])
+    print(f"  {d:2d}   {IDEAL[d]:+.4f}    {NOISY[d]:+.4f}    {np.median(est):+.4f} [{q1:+.4f}, {q3:+.4f}]    {np.median(np.abs(est - IDEAL[d])):.4f}          {np.median(slope):.3f}     {fail:.0%}")
+# CDR уменьшает смещение на всех глубинах (по медиане), но при d >= 4 оно систематическое и одного знака
+assert all(np.median(np.abs(CDR[d][0] - IDEAL[d])) < abs(NOISY[d] - IDEAL[d]) for d in CDR)
+print("  доля наборов с оценкой выше идеала: " + ", ".join(f"d = {d}: {np.mean(CDR[d][0] > IDEAL[d]):.0%}" for d in CDR))
+assert all(np.mean(CDR[d][0] > IDEAL[d]) > 0.8 for d in (4, 6, 8, 10))
+print("  зависимость от числа обучающих схем и доли неклиффордовых гейтов (d = 6, медиана |смещения| и доля вырожденных наборов):")
 CDR2 = {}
 for n_tr in (5, 20):
     for fk in (0.0, 0.1, 0.3):
-        errs = [abs(cdr_estimate(6, n_tr, fk)[0] - IDEAL[6]) for _ in range(5)]
-        CDR2[(n_tr, fk)] = np.mean(errs)
-        print(f"     схем {n_tr:2d}, неклиффордовых {fk:.1f}: {np.mean(errs):.4f}")
-# с когерентной ошибкой — линейная модель «шумное -> идеальное» хуже
-estc, _, _, _ = cdr_estimate(4, 20, 0.1, Noise(p1=0.002, p2=0.01, gad=0.003, coh=0.05))
-noisy_c = expval(run(trotter_circuit(4), Noise(p1=0.002, p2=0.01, gad=0.003, coh=0.05)))
-print(f"  d = 4 с добавленным пере-поворотом 5 %: шумное {noisy_c:+.4f}, CDR {estc:+.4f}, идеал {IDEAL[4]:+.4f}")
-CDR_COH = (noisy_c, estc)
+        est, _, fail, _ = CDR[6] if (n_tr, fk) == (20, 0.1) else cdr_sets(6, n_tr, fk)
+        CDR2[(n_tr, fk)] = (np.median(np.abs(est - IDEAL[6])), fail)
+        print(f"     схем {n_tr:2d}, неклиффордовых {fk:.1f}: {CDR2[(n_tr, fk)][0]:.4f}, вырожденных {fail:.0%}")
+assert CDR2[(5, 0.0)][1] > 0.2 and CDR2[(20, 0.0)][1] == 0
+# когерентная ошибка (пере-поворот R_x на 5 % поверх того же шума): систематического ухудшения нет;
+# при d = 4 растёт разброс оценок (при d = 6 рост разброса от выборки к выборке неустойчив)
+COH = Noise(p1=0.002, p2=0.01, gad=0.003, coh=0.05)
+CDR_COH = {}
+for d in (4, 6):
+    est_c = cdr_sets(d, noise=COH)[0]
+    est_0 = CDR[d][0]
+    CDR_COH[d] = (np.mean(est_0 - IDEAL[d]), np.std(est_0), np.mean(est_c - IDEAL[d]), np.std(est_c))
+    print(f"  d = {d}, пере-поворот 5 %: шумное {expval(run_fast(trotter_circuit(d), COH)):+.4f}; CDR — среднее смещение "
+          f"{CDR_COH[d][2]:+.4f} (без пере-поворота {CDR_COH[d][0]:+.4f}), разброс {CDR_COH[d][3]:.4f} (без него {CDR_COH[d][1]:.4f})")
+    assert abs(CDR_COH[d][2]) < abs(CDR_COH[d][0])
+assert CDR_COH[4][3] > 1.2 * CDR_COH[4][1]  # при d = 4 разброс по наборам больше (в 1,4–1,9 раза при разных зёрнах)
 
 # ---------------------------------------------------------------------------
 section("5. Проверка симметрий и виртуальная дистилляция")
